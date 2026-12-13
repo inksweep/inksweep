@@ -47,6 +47,49 @@ def test_uint16_layers_reduced(tmp_path):
     assert np.array_equal(s.read()[0], (a >> 8).astype(np.uint8))
 
 
+@pytest.mark.parametrize("dtype", ["<u2", ">u2"])
+def test_write_zarr_layers_uses_high_byte(tmp_path, dtype):
+    values = np.arange(65536, dtype=np.uint16).reshape(4, 128, 128)
+    layers = values.astype(dtype)[:, :, ::-1]
+    path = iox.write_zarr_layers(tmp_path / "out.zarr", layers, chunks=(49, 55))
+    surface = iox.open_surface(path)
+    assert surface.layers.dtype == np.uint8
+    np.testing.assert_array_equal(surface.read(), (values[:, :, ::-1] >> 8).astype(np.uint8))
+
+
+def test_write_zarr_layers_rejects_unsupported_dtype_before_replacement(tmp_path):
+    original = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+    path = iox.write_zarr_layers(tmp_path / "out.zarr", original)
+    with pytest.raises(TypeError, match="surface volumes must be uint8"):
+        iox.write_zarr_layers(path, np.full(original.shape, -1, dtype=np.int16))
+    np.testing.assert_array_equal(iox.open_surface(path).read(), original)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_big_endian_uint16_zarr_surface(tmp_path, grouped):
+    import zarr
+
+    values = np.arange(65536, dtype=np.uint16).reshape(4, 128, 128)
+    expected = (values >> 8).astype(np.uint8)
+    path = tmp_path / "surface.zarr"
+    major = int(zarr.__version__.split(".")[0])
+    format_kw = {"zarr_format": 2} if major >= 3 else {"zarr_version": 2}
+    array_kw = {"shape": values.shape, "chunks": (2, 32, 48), "dtype": ">u2"}
+    if grouped:
+        group = zarr.open_group(str(path), mode="w", **format_kw)
+        create_array = group.create_array if major >= 3 else group.create_dataset
+        layers = create_array("0", **array_kw)
+    else:
+        layers = zarr.open_array(str(path), mode="w", **array_kw, **format_kw)
+    layers[:] = values
+    surface = iox.open_surface(path, voxel_size_um=1.0)
+    assert surface.layers.dtype == np.dtype(">u2")
+    np.testing.assert_array_equal(surface.read(), expected)
+    np.testing.assert_array_equal(
+        surface.read(rows=(25, 74), cols=(40, 115)), expected[:, 25:74, 40:115]
+    )
+
+
 def test_node_source_phase_mask(tmp_path):
     src = np.array([[0, 1], [4, 2]])
     np.savez(tmp_path / "ns.npz", source=src)

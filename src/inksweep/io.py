@@ -86,8 +86,10 @@ def to_uint8(a: np.ndarray) -> np.ndarray:
     a = np.asarray(a)
     if a.dtype == np.uint8:
         return a
-    if a.dtype == np.uint16:
-        return (a >> 8).astype(np.uint8)
+    if a.dtype.newbyteorder("=") == np.uint16:
+        result = np.empty_like(a, dtype=np.uint8)
+        np.right_shift(a, 8, dtype=np.uint16, out=result)
+        return result
     raise TypeError(f"surface volumes must be uint8 (or uint16), got {a.dtype}")
 
 
@@ -298,12 +300,14 @@ def write_zarr_layers(path: str | os.PathLike, layers: np.ndarray, attrs: Option
                       chunks: tuple[int, int] = (128, 128)) -> Path:
     """Write a uint8 ``(L, H, W)`` stack as a zarr v2 group with array ``"0"`` (level 0 only), Blosc lz4.
 
+    As on read, uint16 input is reduced to its high byte. Other dtypes besides uint8 and uint16 are rejected.
     This layout is read by inksweep, by villa's ``infer`` and by the PHerc. 343 scripts (which open group ``"0"``).
     """
     import numcodecs
     import shutil
     import zarr
 
+    layers = to_uint8(layers)
     path = Path(path)
     tmp = path.with_name(path.name + ".partial")
     if tmp.exists():
