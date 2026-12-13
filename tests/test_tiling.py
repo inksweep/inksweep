@@ -55,8 +55,10 @@ def test_sliding_grid_covers_every_pixel(h, w):
         cover[y:y + tile, x:x + tile] += 1
     assert (cover[:h, :w] >= 1).all()
     assert (grid[:, 0] + min(tile, h) <= max(h, tile)).all()
-    ys = sorted(set(grid[:, 0].tolist()))
-    assert grid.tolist() == [[y, x] for y in ys for x in sorted(set(grid[:, 1].tolist()))]   # row-major
+    ys = villa_sliding_1d(h, tile, stride)
+    xs = villa_sliding_1d(w, tile, stride)
+    assert grid.dtype == np.int64 and grid.flags.c_contiguous
+    assert grid.tolist() == [[y, x] for y in ys for x in xs]   # row-major
 
 
 def test_inside_mask_positions_match_v8in():
@@ -69,13 +71,25 @@ def test_inside_mask_positions_match_v8in():
         assert [(int(x), int(y)) for y, x in ours] == ref
 
 
+def test_inside_mask_positions_with_gap():
+    mask = np.full((300, 420), 255, dtype=np.uint8)
+    mask[65:121, 95:151] = 0
+    ours = T.inside_mask_positions(mask, 64, 21)
+    ref = v8in_tile_positions(mask, 64, 21)
+    assert ref and ours.flags.c_contiguous and ours.dtype == np.int64
+    assert [(int(x), int(y)) for y, x in ours] == ref
+
+
 def test_v8in_coverage_closing():
     import cv2
 
     m = np.zeros((50, 50), np.uint8)
     m[10:40, 10:40] = 7
     m[20, 20] = 0                                   # a hole the closing fills
+    m = m.T
+    m.flags.writeable = False
     cov = T.v8in_coverage(m)
+    assert not np.shares_memory(cov, m) and cov.dtype == np.uint8
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     ref = cv2.morphologyEx(((m > 0).astype(np.uint8) * 255), cv2.MORPH_CLOSE, kernel)
     assert np.array_equal(cov, ref) and cov[20, 20] == 255
@@ -88,6 +102,36 @@ def test_tiles_touching():
     hit = T.tiles_touching(origins, 32, need)
     for (y, x), h in zip(origins, hit):
         assert h == bool(need[y:y + 32, x:x + 32].any())
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8, np.int64])
+def test_tiles_touching_clips_before_indexing(dtype):
+    edge = 240 if dtype == np.uint8 else 120
+    need = np.zeros((edge + 10, edge + 20), bool)
+    need[-1, -1] = True
+    origins = np.array([[edge, edge], [0, 0], [edge, edge]], dtype=dtype)
+    np.testing.assert_array_equal(T.tiles_touching(origins, 32, need), [True, False, True])
+
+
+def test_tiles_touching_outside_canvas():
+    need = np.zeros((4, 5), bool)
+    need[0, 0] = need[-1, -1] = True
+    origins = np.array([[-1, -1], [-4, 0], [0, -4], [4, 5], [2, 3], [1, 1]])
+    np.testing.assert_array_equal(T.tiles_touching(origins, 2, need), [True, False, False, False, True, False])
+    assert T.tiles_touching(origins[:0], 2, need).shape == (0,)
+    assert not T.tiles_touching(origins, 2, need[:0]).any()
+
+
+@pytest.mark.parametrize("tile,stride", [(4, 2), (5, 3), (13, 4), (25, 1)])
+def test_inside_mask_strided_view(tile, stride):
+    mask = np.ones((13, 34), np.int16)[:, ::-2]
+    mask[1, 3] = -1
+    mask[-1, -1] = 0
+    mask.flags.writeable = False
+    expected = [(y, x) for x, y in v8in_tile_positions(mask, tile, stride)]
+    result = T.inside_mask_positions(mask, tile, stride)
+    assert result.dtype == np.int64 and result.flags.c_contiguous
+    np.testing.assert_array_equal(result, np.array(expected).reshape(-1, 2))
 
 
 # ---- blend windows ----

@@ -50,8 +50,8 @@ from . import io as iox
 from .readers.spec import ReaderSpec, as_probability_batch
 from .resample import (crop_offsets, mask_to_grid, resample_window_cpu, resample_window_gpu, resampled_shape,
                        to_render_grid, xy_scale)
-from .tiling import (blend_window, centre_out, depth_tag, inside_mask_positions, sliding_grid, tiles_touching,
-                     v8in_coverage, window_indices, window_positions)
+from .tiling import (_tile_counts, blend_window, centre_out, depth_tag, inside_mask_positions, sliding_grid,
+                     tiles_touching, v8in_coverage, window_indices, window_positions)
 
 LOG = logging.getLogger("inksweep")
 ORIENTATIONS = ("forward", "reverse")
@@ -367,24 +367,62 @@ class Sweep:
             return None
         plain = self.model_shape(spec)
         take_second = mask_to_grid(self.phase_mask, plain)
-        mine = take_second if phase_index == 1 else ~take_second
         scale = xy_scale(self.voxel_um, spec.voxel_size_um) if spec.needs_resampling(self.voxel_um) else 1.0
         dr, dc = crop_offsets(canvas_shape, plain, pad, scale)
         need = np.zeros(canvas_shape, bool)
-        need[dr:dr + plain[0], dc:dc + plain[1]] = mine
+        region = need[dr:dr + plain[0], dc:dc + plain[1]]
+        if phase_index == 1:
+            region[:] = take_second
+        else:
+            np.logical_not(take_second, out=region)
         return need
 
     # ------------------------------------------------------------------ one map
+    @staticmethod
+    def _window_mask(canvas: torch.Tensor) -> torch.Tensor:
+        # On CPU, a maximum is faster than a logical reduction for unsigned CT layers.
+        if canvas.device.type == "cpu" and canvas.dtype == torch.uint8 and canvas.shape[0]:
+            return canvas.amax(0).bool()
+        return canvas.any(0).bool()
+
     def _box_counts(self, mask: torch.Tensor, origins: np.ndarray, tile: int) -> np.ndarray:
-        """Number of True pixels of ``mask`` (GPU, ``[h, w]``) inside each tile, for origins ``[N, 2]``."""
+        """Number of True pixels of ``mask`` (``[h, w]``) inside each tile, for origins ``[N, 2]``."""
         h, w = mask.shape
-        integral = torch.nn.functional.pad(mask.to(torch.int32).cumsum(0).cumsum(1), (1, 0, 1, 0))
-        o = torch.from_numpy(origins).to(mask.device)
+        if mask.device.type == "cpu" and mask.dtype == torch.bool:
+            return _tile_counts(origins, tile, mask.numpy()).astype(np.int64, copy=False)
+        # Every prefix fits in int32 if the entire boolean mask does.
+        small = mask.dtype == torch.bool and mask.numel() <= torch.iinfo(torch.int32).max
+        dtype = torch.int32 if small else torch.int64
+        integral = torch.zeros((h + 1, w + 1), device=mask.device, dtype=dtype)
+        integral[1:, 1:] = mask
+        integral.cumsum_(0).cumsum_(1)
+        o = torch.as_tensor(origins, device=mask.device, dtype=torch.int64)
         y0 = torch.clamp(o[:, 0], 0, h)
         x0 = torch.clamp(o[:, 1], 0, w)
         y1 = torch.clamp(o[:, 0] + tile, 0, h)
         x1 = torch.clamp(o[:, 1] + tile, 0, w)
-        return (integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]).cpu().numpy()
+        counts = integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]
+        return counts.cpu().long().numpy()
+
+    def _occupied_tiles(self, mask: torch.Tensor, origins: np.ndarray, tile: int) -> np.ndarray:
+        # A hit proves occupancy. On CPU, probe the centres first when they cost less than a mask.
+        if mask.device.type == "cpu" and 0 < origins.nbytes < mask.numel():
+            h, w = mask.shape
+            origins = origins.astype(np.int64, copy=False)
+            y, x = (origins + tile // 2).T
+            if y.min() >= 0 and y.max() < h and x.min() >= 0 and x.max() < w:
+                hits = mask.numpy()[y, x]
+                if hits.all():
+                    return hits
+            # Top/left phase padding can cover the centre. Only clip the far corner
+            # to the mask if every tile overlaps it, so the sample stays in the tile.
+            y, x = origins.T
+            if y.min() > -tile and y.max() < h and x.min() > -tile and x.max() < w:
+                hits = mask.numpy()[np.minimum(y + (tile - 1), h - 1), np.minimum(x + (tile - 1), w - 1)]
+                if hits.all():
+                    return hits
+        # A missed probe says nothing about the rest of the tile.
+        return self._box_counts(mask, origins, tile) > 0
 
     def tile_batches(self, spec: ReaderSpec, canvas: torch.Tensor, need: Optional[np.ndarray], pad: tuple[int, int],
                      batch_size: int) -> list[np.ndarray]:
@@ -403,35 +441,52 @@ class Sweep:
             grid = inside_mask_positions(v8in_coverage(canvas.amax(0).cpu().numpy()), tile, spec.stride)
         if len(grid) == 0:
             return []
+        # Resampled readers schedule on this window itself, so every surviving tile is already nonempty.
+        scheduled_on_window = spec.schedule == "occupancy" and spec.needs_resampling(self.voxel_um)
         if spec.schedule == "occupancy":
-            if spec.needs_resampling(self.voxel_um):
-                occ = (canvas != 0).any(0)                                # resampled readers: the window's data
+            if scheduled_on_window:
+                occupied = self._occupied_tiles(self._window_mask(canvas), grid, tile)
             else:
-                occ = torch.nn.functional.pad(self.occupancy, (pad[1], 0, pad[0], 0))
-            grid = grid[self._box_counts(occ, grid, tile) > 0]
-            if len(grid) == 0:
-                return []
-        if spec.skip_empty == "none":
-            nonempty = np.ones(len(grid), bool)
-        else:
-            nonempty = self._box_counts((canvas != 0).any(0), grid, tile) > 0
-        needed = tiles_touching(grid, tile, need) if need is not None else np.ones(len(grid), bool)
+                # Shift tile origins instead of padding the full mask. _box_counts clips at the edges.
+                occupied = self._occupied_tiles(self.occupancy, grid - pad if any(pad) else grid, tile)
+            if not occupied.all():
+                grid = grid[occupied]
+                if len(grid) == 0:
+                    return []
+        nonempty = None
+        if not scheduled_on_window and spec.skip_empty != "none":
+            nonempty = self._occupied_tiles(self._window_mask(canvas), grid, tile)
+        if need is not None and need.shape == (hc, wc) and tile <= min(hc, wc) and grid.nbytes < need.size:
+            # Every tile fits the canvas. A hit at each far corner proves selection
+            # even with top/left padding. On any miss, count the full tiles below.
+            y, x = grid.T
+            if need[y + (tile - 1), x + (tile - 1)].all():
+                need = None
+        needed = tiles_touching(grid, tile, need) if need is not None else None
+        if nonempty is None or nonempty.all():
+            if needed is not None and not needed.all():
+                if self.cfg.mode == "exact":
+                    # Keep whole reference batches, including a partial last one.
+                    # Copy selected slices so a sparse result does not retain the full grid.
+                    starts = np.arange(0, len(grid), batch_size)
+                    selected = np.logical_or.reduceat(needed, starts)
+                    return [grid[i:i + batch_size].copy() for i in starts[selected]]
+                grid = grid[needed]
+            return [grid[i:i + batch_size] for i in range(0, len(grid), batch_size)]
         if self.cfg.mode == "fast":
-            keep = grid[nonempty & needed]
+            keep = grid[nonempty if needed is None else nonempty & needed]
             return [keep[i:i + batch_size] for i in range(0, len(keep), batch_size)]
-        batches = []
-        for i in range(0, len(grid), batch_size):
-            sl = slice(i, i + batch_size)
-            ne, nd = nonempty[sl], needed[sl]
-            if spec.skip_empty == "tile":
-                if (ne & nd).any():
-                    batches.append(grid[sl][ne])
-            elif spec.skip_empty == "batch":
-                if ne.any() and nd.any():
-                    batches.append(grid[sl])
-            elif nd.any():
-                batches.append(grid[sl])
-        return batches
+
+        starts = np.arange(0, len(grid), batch_size)
+        if spec.skip_empty == "tile":
+            # A needed tile must itself survive the empty-tile filter.
+            selected = np.logical_or.reduceat(nonempty if needed is None else nonempty & needed, starts)
+            return [grid[i:i + batch_size][nonempty[i:i + batch_size]] for i in starts[selected]]
+        # With batch skipping the nonempty and needed tiles may be different.
+        selected = np.logical_or.reduceat(nonempty, starts)
+        if needed is not None:
+            selected &= np.logical_or.reduceat(needed, starts)
+        return [grid[i:i + batch_size] for i in starts[selected]]
 
     def _forward_fn(self, spec: ReaderSpec, module: torch.nn.Module, batch_size: int,
                     amp: Optional[torch.dtype]) -> Callable[[torch.Tensor], torch.Tensor]:
@@ -488,47 +543,63 @@ class Sweep:
         _, hc, wc = canvas.shape
         with stage("schedule"):
             need = self.need_mask(spec, phase_index, pad, (hc, wc))
+            if need is not None and not need.any():
+                # The merge takes no pixels from this phase. Still return its unpadded map for keep_phases.
+                del canvas
+                return torch.zeros(self.model_shape(spec), dtype=torch.float32, device=self.device), 0
             batches = self.tile_batches(spec, canvas, need, pad, batch_size)
+            del need  # The padded selection mask is only used for scheduling.
         p = spec.tile
-        hb, wb = max(hc, p), max(wc, p)                              # canvases smaller than a tile: zero-pad
-        if (hb, wb) != (hc, wc):
-            canvas = torch.nn.functional.pad(canvas, (0, wb - wc, 0, hb - hc))
+        if not batches:
+            # Every pixel has zero contributions. Blend one pixel to preserve the reader's weight checks,
+            # then expand only to the unpadded shape after checking the crop.
+            del canvas
+            hb = wb = 1
+        else:
+            hb, wb = max(hc, p), max(wc, p)                              # canvases smaller than a tile: zero-pad
+            if (hb, wb) != (hc, wc):
+                canvas = torch.nn.functional.pad(canvas, (0, wb - wc, 0, hb - hc))
         num = torch.zeros((hb, wb), dtype=torch.float32, device=self.device)
         den = torch.zeros_like(num)
-        w = blend_window(spec.blend, p, spec.blend_floor).to(self.device)
-        wden = torch.ones_like(w) if spec.stitch == "count" else w
-        ar = torch.arange(p, device=self.device)
-        exact = self.cfg.mode == "exact"
+        w = blend_window(spec.blend, p, spec.blend_floor)
         if not batches:
             n = 0
         else:
+            w = w.to(self.device)
+            wden = torch.ones_like(w) if spec.stitch == "count" else w
+            ar = torch.arange(p, device=self.device)
+            exact = self.cfg.mode == "exact"
+
             # All origins go to the GPU once; tiles are gathered and preprocessed in groups of whole batches (the
             # preprocessing is per tile, so grouping changes no value) and the forward passes then run batch by batch
             # in the reference's composition, with no host synchronisation inside a group.
-            sizes = [len(b) for b in batches]
-            bounds = np.cumsum([0] + sizes)
-            n = int(bounds[-1])
+            sizes = list(map(len, batches))
+            n = sum(sizes)
             origins = torch.from_numpy(np.concatenate(batches)).to(self.device)
             group_tiles = max(batch_size, int(self.cfg.group_bytes // max(1, spec.window_layers * p * p * 4)))
             bi = 0
-            while bi < len(batches):
+            if not exact:
+                del batches  # Only exact blending needs the original host coordinates.
+            start = 0
+            while bi < len(sizes):
                 bj, count = bi, 0
-                while bj < len(batches) and (count == 0 or count + sizes[bj] <= group_tiles):
+                while bj < len(sizes) and (count == 0 or count + sizes[bj] <= group_tiles):
                     count += sizes[bj]
                     bj += 1
-                g0, g1 = int(bounds[bi]), int(bounds[bj])
                 with stage("read"):
-                    og = origins[g0:g1]
+                    og = origins[start:start + count]
+                    start += count
                     rows_g = (og[:, 0:1] + ar)[:, :, None]                   # [G, p, 1]
                     cols_g = (og[:, 1:2] + ar)[:, None, :]                   # [G, 1, p]
                     tiles_g = canvas[:, rows_g, cols_g].permute(1, 0, 2, 3)  # [G, W, p, p] uint8
+                a1 = 0  # Batch offsets within this group.
                 with stage("normalise"):
                     x_g = (spec.preprocess(tiles_g) if spec.batched
                            else torch.stack([spec.preprocess(t) for t in tiles_g]))
                     support_g = tiles_g.any(1) if spec.zero_empty_columns else None
                 for b in range(bi, bj):
-                    a0, a1 = int(bounds[b]) - g0, int(bounds[b + 1]) - g0
-                    k = a1 - a0
+                    k = sizes[b]
+                    a0, a1 = a1, a1 + k
                     with stage("forward"):
                         x = x_g[a0:a1]
                         if self.cfg.compile and k < batch_size:              # fixed shapes for the compiled graph
@@ -557,6 +628,8 @@ class Sweep:
         plain = self.model_shape(spec)
         scale = xy_scale(self.voxel_um, spec.voxel_size_um) if spec.needs_resampling(self.voxel_um) else 1.0
         dr, dc = crop_offsets((hc, wc), plain, pad, scale) if pad != (0, 0) else (0, 0)
+        if n == 0:
+            return m.expand(plain).contiguous(), 0
         return m[dr:dr + plain[0], dc:dc + plain[1]], n
 
     # ------------------------------------------------------------------ calibration and writing

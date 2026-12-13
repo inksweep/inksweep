@@ -45,7 +45,10 @@ def sliding_grid(height: int, width: int, tile: int, stride: int) -> np.ndarray:
     """Tile origins ``(y, x)``, int64 ``[N, 2]``, row-major (y outer, x inner) like villa's ``iter_blocks``."""
     ys = sliding_positions(height, tile, stride)
     xs = sliding_positions(width, tile, stride)
-    grid = np.array([(y, x) for y in ys for x in xs], dtype=np.int64)
+    # Broadcast each axis into the output instead of building a Python tuple per tile.
+    grid = np.empty((len(ys), len(xs), 2), dtype=np.int64)
+    grid[:, :, 0] = np.asarray(ys)[:, None]
+    grid[:, :, 1] = xs
     return grid.reshape(-1, 2)
 
 
@@ -53,9 +56,28 @@ def v8in_coverage(window_max: np.ndarray) -> np.ndarray:
     """v8-in coverage mask: ``max over depth > 0`` then a 7x7 elliptical closing (uint8 0/255)."""
     import cv2
 
-    coverage = (np.asarray(window_max) > 0).astype(np.uint8) * 255
+    # Threshold and close in one contiguous buffer, leaving the input untouched.
+    coverage = np.empty(np.shape(window_max), dtype=np.uint8)
+    np.greater(window_max, 0, out=coverage)
+    coverage *= 255
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    return cv2.morphologyEx(coverage, cv2.MORPH_CLOSE, kernel)
+    return cv2.morphologyEx(coverage, cv2.MORPH_CLOSE, kernel, dst=coverage)
+
+
+def _mask_integral(mask: np.ndarray) -> np.ndarray:
+    """Padded prefix counts without full-size int64 cumsum temporaries."""
+    import cv2
+
+    # Reuse contiguous boolean storage only when True is stored as 1.
+    # Views over e.g. 0/255 coverage still need normalization before summing.
+    mask = np.asarray(mask)
+    if mask.dtype == bool and mask.flags.c_contiguous and mask.view(np.uint8).max(initial=0) <= 1:
+        binary = mask.view(np.uint8)
+    else:
+        binary = np.greater(mask, 0, order="C").view(np.uint8)
+    # Float64 keeps counts exact when a prefix could exceed int32.
+    depth = cv2.CV_32S if binary.size <= np.iinfo(np.int32).max else cv2.CV_64F
+    return cv2.integral(binary, sdepth=depth)
 
 
 def inside_mask_positions(mask: np.ndarray, tile: int, stride: int) -> np.ndarray:
@@ -63,30 +85,43 @@ def inside_mask_positions(mask: np.ndarray, tile: int, stride: int) -> np.ndarra
 
     Unlike the sliding grid there is no final edge-aligned tile.
     """
-    inside = np.asarray(mask) > 0
-    height, width = inside.shape
-    integral = np.pad(inside.astype(np.int64).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    height, width = np.shape(mask)
+    tile, stride = int(tile), int(stride)
     ys = np.arange(0, height - tile + 1, stride, dtype=np.int64)
     xs = np.arange(0, width - tile + 1, stride, dtype=np.int64)
     if len(ys) == 0 or len(xs) == 0:
         return np.zeros((0, 2), np.int64)
-    yy, xx = np.meshgrid(ys, xs, indexing="ij")
-    total = (integral[yy + tile, xx + tile] - integral[yy, xx + tile] - integral[yy + tile, xx] + integral[yy, xx])
-    keep = total == tile * tile
-    return np.stack([yy[keep], xx[keep]], axis=1).astype(np.int64).reshape(-1, 2)
+    integral = _mask_integral(mask)
+    # Broadcast the axes instead of storing two full coordinate grids.
+    y0, x0 = np.ix_(ys, xs)
+    y1, x1 = y0 + tile, x0 + tile
+    total = integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]
+    del integral
+    rows, cols = np.nonzero(total == tile * tile)
+    return np.column_stack((ys[rows], xs[cols]))
 
 
-def tiles_touching(origins: np.ndarray, tile: int, need: np.ndarray) -> np.ndarray:
-    """Boolean per origin: does the tile overlap any True pixel of ``need`` (same grid as the origins)?"""
+def _tile_counts(origins: np.ndarray, tile: int, need: np.ndarray) -> np.ndarray:
+    """Count selected pixels in each tile, clipping at the mask boundaries."""
     if len(origins) == 0:
-        return np.zeros(0, bool)
+        return np.zeros(0, np.int32)
     h, w = need.shape
-    integral = np.pad(need.astype(np.int64).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    if not h or not w:
+        return np.zeros(len(origins), np.int32)
+    integral = _mask_integral(np.asarray(need, dtype=bool))
+    # Promote narrow coordinates before adding the tile width.
+    origins = np.asarray(origins, dtype=np.int64)
+    tile = int(tile)
     y0 = np.clip(origins[:, 0], 0, h)
     x0 = np.clip(origins[:, 1], 0, w)
     y1 = np.clip(origins[:, 0] + tile, 0, h)
     x1 = np.clip(origins[:, 1] + tile, 0, w)
-    return (integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]) > 0
+    return integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]
+
+
+def tiles_touching(origins: np.ndarray, tile: int, need: np.ndarray) -> np.ndarray:
+    """Boolean per origin: does the tile overlap any True pixel of ``need`` (same grid as the origins)?"""
+    return _tile_counts(origins, tile, need) > 0
 
 
 # ----------------------------------------------------------------------------------------------- blend windows
