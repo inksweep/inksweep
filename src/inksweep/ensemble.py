@@ -31,6 +31,7 @@ from typing import Optional, Sequence
 import numpy as np
 
 from . import io as iox
+from ._redraw import staged_outputs
 from .tiling import depth_tag
 
 P_LO, P_HI = 1.0, 99.5
@@ -90,6 +91,7 @@ class EnsembleConfig:
     voxel_um: Optional[float] = None
     bins: dict[str, str] = field(default_factory=dict)      # model -> "villa129" | "fine"
     grey: bool = True
+    recorded_readers: Sequence[str] = ()  # Redraw input directories, independent of histogram selection.
 
 
 def map_file(out: Path, model: str, side: str, d: int) -> Path:
@@ -99,6 +101,10 @@ def map_file(out: Path, model: str, side: str, d: int) -> Path:
 
 def _ct_stats(surface: iox.SurfaceVolume, write_depths: Sequence[int]) -> tuple[np.ndarray, list, dict]:
     mid = surface.n_layers // 2
+    min_depth, max_depth = -mid, surface.n_layers - 1 - mid
+    for depth in write_depths:
+        if not min_depth <= depth <= max_depth:
+            raise ValueError(f"{surface.name}: CT depth {depth} outside [{min_depth}, {max_depth}]")
     lo_l, hi_l = max(0, mid - 15), min(surface.n_layers - 1, mid + 15)
     valid = np.zeros((surface.height, surface.width), bool)
     hist = np.zeros(256, np.int64)
@@ -115,9 +121,124 @@ def _ct_stats(surface: iox.SurfaceVolume, write_depths: Sequence[int]) -> tuple[
     return valid, [ct_lo, ct_hi], dict(ct=ct, layers=[lo_l, hi_l], mid=mid)
 
 
+def _decode_reader_map(path: Path) -> np.ndarray:
+    import tifffile
+
+    with tifffile.TiffFile(path) as tif:
+        # The default decode can silently select one series or return palette indices.
+        if len(tif.pages) != 1 or len(tif.series) != 1:
+            raise ValueError(f"{path}: expected a single reader map")
+        page = tif.pages[0]
+        if page.photometric == tifffile.PHOTOMETRIC.PALETTE:
+            raise ValueError(f"{path}: palette indices cannot be used as probabilities")
+        if page.axes != "YX" or page.shape != tif.series[0].shape:
+            raise ValueError(f"{path}: expected a 2D reader map, got TIFF shape {page.shape}")
+        size = tif.filehandle.size
+        if any(offset + count > size for offset, count in zip(page.dataoffsets, page.databytecounts)):
+            raise ValueError(f"{path}: truncated TIFF data")
+        return tif.asarray()
+
+
+def _reader_map(path: Path, valid: np.ndarray) -> np.ndarray:
+    """Mask undefined margins and check reader probabilities before converting to float32."""
+    m = _decode_reader_map(path)
+    if m.shape != valid.shape:
+        raise ValueError(f"{path}: shape {m.shape} != surface {valid.shape}")
+    # Clear margins in the decoded array before any arithmetic. Bound the temporary mask by rows.
+    for row in range(0, len(m), 128):
+        rows = slice(row, row + 128)
+        if valid[rows].all():
+            continue
+        if not m.flags.writeable:
+            m = m.copy()  # Only read-only maps with margins need a writable copy.
+        m[rows][~valid[rows]] = 0
+    # Both comparisons must succeed, so NaNs also fail the range check.
+    if m.dtype.kind not in "buif" or not (m.min(initial=0) >= 0 and m.max(initial=1) <= 1):
+        raise ValueError(f"{path}: expected finite probabilities in [0, 1] at valid surface pixels")
+    return m.astype(np.float32, copy=False)
+
+
+def _reader_directories(out: Path, cfg: EnsembleConfig) -> list[Path]:
+    """Collect reader directories and reject overlapping ensemble directories."""
+    ink = out / "ink"
+    reading = ink / "ensemble"
+    blind = reading / "blind"
+    outputs = [p for p in (reading, blind) if p.is_dir()]
+    directories = []
+    if len(outputs) == 2 and reading.samefile(blind):
+        raise ValueError(f"reading and blind ensemble directories overlap: {reading} and {blind}")
+
+    # Runs record bins even for readers omitted from the ensemble.
+    for model in dict.fromkeys([*cfg.models, *cfg.bins, *cfg.recorded_readers]):
+        reader = ink / model
+        sources = [reader, reader / "blind"]
+        for side in ("reading", "blind"):
+            raw = reader / "raw" / side
+            if raw.is_dir():
+                sources.append(raw)
+                sources.extend(raw.glob("phase_*"))
+        for source in sources:
+            if not source.is_dir():
+                continue
+            directories.append(source)
+            for target in outputs:
+                if target.samefile(source):
+                    raise ValueError(f"ensemble and reader directories overlap: {target} and {source}")
+    return directories
+
+
+def _redraw_inputs(out: Path, cfg: EnsembleConfig) -> list[Path]:
+    """Include absent maps and resume markers, which can appear while staging."""
+    outputs = set(cfg.write_depths) | {cfg.display_depth}
+    paths = []
+    for model in cfg.models:
+        for side, depths in (("reading", outputs.union(cfg.stat_depths)), ("blind", outputs)):
+            for d in depths:
+                paths.append(map_file(out, model, side, d))
+                paths.append(out / "ink" / model / ".done" / f"{side}_{depth_tag(d)}.json")
+    return paths
+
+
+def _output_maps(out: Path, cfg: EnsembleConfig, stats: dict, depths: Sequence[int]) -> dict:
+    """Check the maps needed at each output depth before replacing any ensemble files."""
+    ens = stats["ensemble"]
+    shape = (stats["H"], stats["W"])
+    maps = {}
+    for d in depths:
+        for side in ("reading", "blind"):
+            target = map_file(out, "ensemble", side, d)
+            label = f"{side} ensemble"
+            display = out / "ink" / "ensemble.tif"
+            if side == "reading" and d == cfg.display_depth and display.exists():
+                target, label = display, "display"
+            replacing = target.exists()
+            if replacing and "p1" not in ens:
+                raise ValueError(f"{target}: cannot regenerate {label} depth {d} without ensemble statistics")
+            inputs = []
+            for model in ens["models"]:
+                path = map_file(out, model, side, d)
+                if not path.is_file():
+                    if replacing:
+                        raise ValueError(f"{target}: cannot regenerate {label} depth {d}, missing {path}")
+                    continue
+                # The statistics pass already decoded and checked these reading maps.
+                if side != "reading" or d not in stats["models"][model]["depths"]:
+                    actual = iox.tif_shape(path)
+                    if actual != shape:
+                        raise ValueError(f"{path}: shape {actual} != surface {shape}")
+                inputs.append((model, path))
+            maps[d, side] = inputs
+    return maps
+
+
 def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig) -> dict:
     """The recipe's statistics, the ensemble maps and the images; returns the stats dict (also ``ink/stats.json``)."""
     out = Path(out_dir)
+    with staged_outputs(out, _reader_directories(out, cfg), _redraw_inputs(out, cfg)) as stage:
+        return _compute(out, surface, cfg, stage)
+
+
+def _compute(out: Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig, stage) -> dict:
     flip = parse_flip(cfg.orientation)
     h, w = surface.height, surface.width
     valid, (ct_lo, ct_hi), ctx = _ct_stats(surface, sorted(set(cfg.write_depths) | {cfg.display_depth}))
@@ -137,9 +258,7 @@ def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig
             p = map_file(out, model, "reading", d)
             if not p.is_file():
                 continue
-            m = iox.read_tif(p).astype(np.float32, copy=False)
-            if m.shape != (h, w):
-                raise ValueError(f"{p}: shape {m.shape} != surface {(h, w)}")
+            m = _reader_map(p, valid)
             v = m[valid]
             if villa:
                 hist += np.bincount(np.rint(v * 128).astype(np.int64), minlength=129)[:129]
@@ -175,28 +294,33 @@ def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig
         ens["n_grid"] = int(e.size)
     stats["ensemble"] = ens
     stats["orientation"] = cfg.orientation
+    output_depths = sorted(set(cfg.write_depths) | {cfg.display_depth})
+    maps = _output_maps(out, cfg, stats, output_depths)
+    # Reader paths above point to the original files. Write each group to
+    # a temporary tree on the filesystem where it will be published.
+    out = stage("ink")
+    if cfg.grey:
+        for name in (surface.name, *ens["models"]):
+            if "/" in name or "\\" in name:
+                raise ValueError(f"expected a grey image name without path separators: {name!r}")
+        grey = stage("ink/grey") / "ink" / "grey"
     iox.write_tif(out / "ink" / "valid.tif", valid.astype(np.uint8))
 
-    for d in sorted(set(cfg.write_depths) | {cfg.display_depth}):
+    for d in output_depths:
         ct = ctx["ct"][d].astype(np.float32)
         if cfg.grey:
-            iox.write_png(out / "ink" / "grey" / f"{surface.name}__ct__d{d:+03d}.png",
+            iox.write_png(grey / f"{surface.name}__ct__d{d:+03d}.png",
                           to8(ct, ct_lo, ct_hi, valid, flip))
         for side, suffix in (("reading", ""), ("blind", "_blind")):
             acc, nmod = None, 0
-            for model in cfg.models:
+            for model, p in maps[d, side]:
                 s = stats["models"][model]
-                if "p1" not in s:
-                    continue
-                p = map_file(out, model, side, d)
-                if not p.is_file():
-                    continue
-                m = iox.read_tif(p).astype(np.float32, copy=False)
+                m = _reader_map(p, valid)
                 if cfg.grey:
                     short = RECIPE_NAMES.get(model, model)
-                    iox.write_png(out / "ink" / "grey" / f"{surface.name}__{short}{suffix}__d{d:+03d}.png",
+                    iox.write_png(grey / f"{surface.name}__{short}{suffix}__d{d:+03d}.png",
                                   to8(m, s["p1"], s["p99_5"], valid, flip))
-                if ens.get("p1") is not None and model in ens["models"]:
+                if ens.get("p1") is not None:
                     zc = (m - s["mean"]) / s["sd"]
                     acc = zc if acc is None else acc + zc
                     nmod += 1
@@ -204,10 +328,10 @@ def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig
                 continue
             e = (acc / nmod).astype(np.float32)
             e_store = np.where(valid, e, np.float32(0))
-            edir = out / "ink" / "ensemble" if side == "reading" else out / "ink" / "ensemble" / "blind"
-            iox.write_tif(edir / f"{depth_tag(d)}.tif", e_store)
+            maps_root = stage("ink/ensemble" if side == "reading" else "ink/ensemble/blind")
+            iox.write_tif(map_file(maps_root, "ensemble", side, d), e_store)
             if cfg.grey:
-                iox.write_png(out / "ink" / "grey" / f"{surface.name}__ensemble{suffix}__d{d:+03d}.png",
+                iox.write_png(grey / f"{surface.name}__ensemble{suffix}__d{d:+03d}.png",
                               to8(e, ens["p1"], ens["p99_5"], valid, flip))
             if side == "reading":
                 u = np.clip((e - ens["p1"]) / max(ens["p99_5"] - ens["p1"], 1e-9), 0, 1).astype(np.float32)

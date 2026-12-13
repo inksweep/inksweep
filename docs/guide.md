@@ -198,6 +198,21 @@ normal, positive away from the scroll axis. On such renders the readers' **readi
 (the released readers read inward); `--reading forward` changes that for renders stacked the other way. The voxel size
 comes from `surface.json` (`voxel_size_um`) or `--voxel-um`, never from a file name.
 
+**Redrawing an ensemble.** Each reader TIFF must contain one 2D map of probabilities.
+Use the sample values directly. Palette indices and files with multiple pages or series are rejected.
+Allow space for one new set of compressed outputs alongside the old files.
+If the filesystem lacks hard links, allow space for a backup copy of the old files too.
+Keep the reading and blind ensemble directories separate from one another and from reader maps,
+including when using symbolic links. Reader TIFFs can link to separate storage. If publishing a redraw
+changes which file a reader link points to or makes a broken link resolve, InkSweep rolls back the redraw.
+InkSweep finishes reading the maps and encoding the new files before replacing any previous results.
+It rechecks file metadata for the selected maps and resume markers before replacement. If an input
+changed, wait for the reader to finish and retry. This check does not lock the files.
+A bad map or encoding error leaves the previous results intact. Files are then replaced individually,
+with `stats.json` last. On a rename error or Ctrl-C, InkSweep tries to restore the previous files.
+If a restore fails, the error identifies the retained backup. Run only one writer per output directory.
+After a crash or forced termination, rerun the redraw before using the results.
+
 Output directory:
 
 | Path | Content |
