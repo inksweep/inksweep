@@ -24,8 +24,16 @@ from __future__ import annotations
 
 import json
 import math
+import operator
+import os
+import shutil
+import stat
+import zlib
+from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Optional, Sequence
 
 import numpy as np
@@ -271,22 +279,282 @@ def overlay(ct: np.ndarray, ct_lo: float, ct_hi: float, e: np.ndarray, e_lo: flo
     return canvas
 
 
+class DepthMeanInputError(ValueError):
+    """Selected depth-mean inputs cannot refresh the requested maps."""
+
+
+def _mean_index(value: int, field: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise DepthMeanInputError(f"{field} must be an integer, got {value!r}")
+    try:
+        return operator.index(value)
+    except TypeError as exc:
+        raise DepthMeanInputError(f"{field} must be an integer, got {value!r}") from exc
+
+
+def _read_mean_map(path: Path) -> np.ndarray:
+    import tifffile
+
+    with tifffile.TiffFile(path) as tif:
+        # The default decode silently selects the first series and returns palette indices.
+        if len(tif.pages) != 1 or len(tif.series) != 1 or len(tif.series[0].shape) != 2:
+            raise ValueError("expected a single 2D ink map")
+        page = tif.pages[0]
+        if page.photometric == tifffile.PHOTOMETRIC.PALETTE:
+            raise ValueError("palette indices cannot be used as ink values")
+        size = tif.filehandle.size
+        if any(offset + count > size for offset, count in zip(page.dataoffsets, page.databytecounts)):
+            raise ValueError("truncated TIFF data")
+        return tif.asarray()
+
+
+def _mean_window(files: Sequence[Path]) -> np.ndarray:
+    acc = None
+    for path in files:
+        try:
+            image = _read_mean_map(path)
+        except (OSError, ValueError, RuntimeError, zlib.error) as exc:
+            raise DepthMeanInputError(f"cannot decode {path}: {exc}") from exc
+        if image.ndim != 2 or not image.size:
+            raise DepthMeanInputError(f"{path} has shape {image.shape}, expected a 2D ink map")
+        if acc is not None and image.shape != acc.shape:
+            raise DepthMeanInputError(f"{path} has shape {image.shape}, expected {acc.shape} from {files[0]}")
+        if image.dtype.kind not in "buif":
+            raise DepthMeanInputError(f"{path} must contain real samples, got {image.dtype}")
+        # Check the sum to catch non-finite inputs and overflow in either the cast or addition.
+        with np.errstate(over="ignore", invalid="ignore"):
+            if acc is None:
+                # Own the accumulator even when the decoder reuses a float32 buffer.
+                acc = image.astype(np.float32)
+            else:
+                np.add(acc, image, out=acc, dtype=np.float32)
+        # Reductions propagate NaNs without allocating a full-size mask.
+        if not np.isfinite(acc.min()) or not np.isfinite(acc.max()):
+            raise DepthMeanInputError(f"non-finite depth sum while adding {path}")
+        del image
+    acc /= len(files)
+    return acc
+
+
+def _input_id(path: Path) -> Optional[tuple[int, int, int, int, int]]:
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _publish_depth_maps(staged: list[tuple[Path, Path]], retained: set[Path],
+                        sources: dict[Path, Optional[tuple[int, int, int, int, int]]]) -> None:
+    """Restore directory entries after a publication error or interrupt."""
+    # Overlapping windows can read different versions of the same inode.
+    # Check before creating hard-link backups, which can change ctime.
+    for source, original in sources.items():
+        if _input_id(source) != original:
+            raise DepthMeanInputError(f"input changed while computing depth means: {source}")
+
+    # Finish all backup writes before changing any live directory entry.
+    prepared = []
+    for temporary, target in staged:
+        backup = temporary.with_suffix(".previous")
+        if target.is_symlink():
+            backup.symlink_to(target.readlink())
+        elif target.exists():
+            # Replacement unlinks the old name. Keep its inode without copying a full map.
+            try:
+                backup.hardlink_to(target)
+            except OSError:
+                shutil.copy2(target, backup)
+        else:
+            backup = None
+        prepared.append((temporary, target, backup))
+
+    attempted = []
+    created = []
+    try:
+        published = {}
+        for temporary, target, backup in prepared:
+            missing = []
+            for parent in (target.parent, *target.parent.parents):
+                if parent.is_dir():
+                    break
+                missing.append(parent)
+            for directory in reversed(missing):
+                directory.mkdir()
+                created.append(directory)
+
+            installed = temporary.lstat()
+            attempted.append((temporary, target, backup, installed))
+            temporary.replace(target)
+            published[installed.st_dev, installed.st_ino] = target
+
+        # A rename or mkdir can redirect a selected symlink, even in an
+        # incomplete window. Check actual filesystem lookup while we can undo it.
+        for source, original in sources.items():
+            current = _input_id(source)
+            identity = current[:2] if current else None
+            if identity != (original[:2] if original else None):
+                output = published.get(identity, "output directory")
+                raise DepthMeanInputError(f"{output} overlaps a selected input map: {source}")
+    except (DepthMeanInputError, OSError, KeyboardInterrupt) as exc:
+        for temporary, target, backup, installed in reversed(attempted):
+            try:
+                # An interrupt can arrive on either side of the atomic rename.
+                try:
+                    temporary.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    continue
+                if not os.path.samestat(target.lstat(), installed):
+                    raise OSError("destination changed after publication")
+                if backup is None:
+                    target.unlink()
+                else:
+                    backup.replace(target)
+            except (OSError, KeyboardInterrupt) as rollback_error:
+                if backup is not None:
+                    retained.add(backup.parent)
+                    exc.add_note(f"Could not restore {target} from {backup}: {rollback_error}")
+                else:
+                    exc.add_note(f"Could not remove {target}: {rollback_error}")
+        for directory in reversed(created):
+            try:
+                directory.rmdir()
+            except (OSError, KeyboardInterrupt) as cleanup_error:
+                exc.add_note(f"Could not remove {directory}: {cleanup_error}")
+        raise
+
+
 def depth_mean(out_dir: str | Path, model: str, offsets: Sequence[int], depths: Sequence[int],
                new_name: Optional[str] = None) -> str:
     """A derived model whose map at ``d`` is the mean of ``model`` at ``d + offset`` (e.g. Hecate's +-1 ensemble or
-    the z-window average of ``zavg_infer.sh``); written as ``ink/<new_name>/dNN.tif`` (and ``blind/``)."""
+    the z-window average of ``zavg_infer.sh``); written as ``ink/<new_name>/dNN.tif`` (and ``blind/``).
+
+    Complete windows require 2D ink maps and output directories distinct from the source model
+    directories and from each other. Incomplete windows are skipped unless a requested output TIFF already exists.
+    The compressed outputs are staged on their destination filesystems before publication.
+    """
+    # Widen NumPy integers before addition so a window cannot wrap to another TIFF.
+    depths = [_mean_index(d, "depth") for d in depths]
+    offsets = [_mean_index(o, "offset") for o in offsets]
+    if not offsets:
+        raise DepthMeanInputError("depth mean requires at least one offset")
     out = Path(out_dir)
     name = new_name or f"{model}_dmean{'_'.join(str(o) for o in offsets)}"
+    # Receipt lookup assumes that the selected name owns both output directories.
+    if Path(name).name != name or name == "..":
+        raise DepthMeanInputError(f"expected a single model name for --name, got {name!r}")
+    if name.casefold() == "ensemble":
+        raise DepthMeanInputError("the ensemble output name is reserved. Use a different --name")
+    source_directories = [
+        directory for side in ("reading", "blind")
+        if (directory := map_file(out, model, side, 0).parent).is_dir()
+    ]
+    jobs = []
+    sources = {}
+    unique_depths = dict.fromkeys(depths)
     for side in ("reading", "blind"):
-        for d in depths:
+        for d in unique_depths:
+            target = map_file(out, name, side, d)
             files = [map_file(out, model, side, d + o) for o in offsets]
-            if not all(f.is_file() for f in files):
-                continue
-            acc = None
-            for f in files:
-                m = iox.read_tif(f).astype(np.float32)
-                acc = m if acc is None else acc + m
-            iox.write_tif(map_file(out, name, side, d), (acc / len(files)).astype(np.float32))
+            for path in files:
+                if path not in sources:
+                    sources[path] = _input_id(path)
+            missing = next((path for path in files if sources[path] is None), None)
+            if missing is None:
+                # Replacing a sweep TIFF would leave its resume marker certifying a derived map.
+                marker = out / "ink" / name / ".done" / f"{side}_{depth_tag(d)}.json"
+                try:
+                    marker.lstat()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise DepthMeanInputError(f"cannot check sweep receipt {marker}: {exc}") from exc
+                else:
+                    raise DepthMeanInputError(f"{target} has a sweep receipt at {marker}. Use a different --name")
+                jobs.append((target, files))
+            elif target.is_file():
+                raise DepthMeanInputError(
+                    f"cannot refresh {target}: missing input {missing}. Restore the input or use a new --name"
+                )
+
+    if not jobs:
+        return name
+
+    reading_directory = map_file(out, name, "reading", 0).parent
+    blind_directory = map_file(out, name, "blind", 0).parent
+    ensemble_dirs = [map_file(out, "ensemble", side, 0).parent for side in ("reading", "blind")]
+    for directory in (reading_directory, blind_directory):
+        if directory.is_symlink():
+            raise DepthMeanInputError(f"output directory is a symlink: {directory}. Use a different --name")
+        if directory.is_dir() and any(p.is_dir() and p.samefile(directory) for p in ensemble_dirs):
+            raise DepthMeanInputError(f"{directory} overlaps ensemble outputs. Use a different --name")
+    if (reading_directory.is_dir() and blind_directory.is_dir()
+            and reading_directory.samefile(blind_directory)):
+        raise DepthMeanInputError(
+            f"reading and blind output directories overlap: {reading_directory} and {blind_directory}"
+        )
+
+    replacement_flags = stat.UF_IMMUTABLE | stat.SF_IMMUTABLE | stat.UF_APPEND | stat.SF_APPEND
+    ancestors = {}
+    for directory in dict.fromkeys(target.parent for target, _ in jobs):
+        if directory.is_dir() and any(directory.samefile(source) for source in source_directories):
+            raise DepthMeanInputError(f"output directory overlaps a source model directory: {directory}")
+        for parent in (directory, *directory.parents):
+            if parent.is_dir():
+                if getattr(parent.stat(), "st_flags", 0) & replacement_flags:
+                    raise DepthMeanInputError(f"output parent cannot be modified because of file flags: {parent}")
+                ancestors[directory] = parent
+                break
+            if parent.exists() or parent.is_symlink():
+                raise DepthMeanInputError(f"output parent is not a directory: {parent}")
+
+    for target, _ in jobs:
+        # Rename replaces the directory entry, so check any symlink's own metadata.
+        try:
+            entry = target.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(entry.st_mode):
+            raise DepthMeanInputError(f"output TIFF path is a directory: {target}")
+        if not (stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode)):
+            raise DepthMeanInputError(f"expected a regular output TIFF or symlink: {target}")
+        if getattr(entry, "st_flags", 0) & replacement_flags:
+            raise DepthMeanInputError(f"output TIFF cannot be replaced because of file flags: {target}")
+
+    retained: set[Path] = set()
+
+    def clean_staging(directory: Path, _exc_type, exc, _traceback) -> None:
+        if directory in retained:
+            return
+        try:
+            shutil.rmtree(directory)
+        except (OSError, KeyboardInterrupt) as cleanup_error:
+            note = f"Could not remove staging directory {directory}: {cleanup_error}"
+            if exc is None:
+                cleanup_error.add_note(note)
+                raise
+            exc.add_note(note)
+
+    with ExitStack() as stack:
+        staging_dirs = {}
+        staged = []
+        for target, files in jobs:
+            # Use the nearest existing destination ancestor so staging needs
+            # neither a cross-filesystem rename nor early output directories.
+            ancestor = ancestors[target.parent]
+            if ancestor not in staging_dirs:
+                directory = Path(mkdtemp(prefix=".depth-mean-", dir=ancestor))
+                stack.push(partial(clean_staging, directory))
+                staging_dirs[ancestor] = directory
+            temporary = staging_dirs[ancestor] / f"{len(staged)}.tif"
+            iox.write_tif(temporary, _mean_window(files))
+            staged.append((temporary, target))
+
+        _publish_depth_maps(staged, retained, sources)
     return name
 
 
