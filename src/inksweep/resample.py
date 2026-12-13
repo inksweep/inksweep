@@ -46,17 +46,6 @@ def interpolation_mode(native_um: float, target_um: float) -> str:
     return "area" if xy_scale(native_um, target_um) < 0.95 else "linear"
 
 
-def _depth_interp_numpy(volume: np.ndarray, positions: np.ndarray, i: int) -> np.ndarray:
-    """Plane ``i``: ``vol[lo] * (1 - f) + vol[hi] * f`` in float32, exactly as ``hecate_prep.py`` computes it."""
-    depth = volume.shape[0]
-    lo = np.floor(positions).astype(int)
-    frac = (positions - lo).astype(np.float32)
-    hi = np.minimum(lo + 1, depth - 1)
-    one_minus = (1 - frac)
-    return (np.asarray(volume[lo[i]]).astype(np.float32) * one_minus[i]
-            + np.asarray(volume[hi[i]]).astype(np.float32) * frac[i])
-
-
 def resample_window_cpu(volume: np.ndarray, positions: np.ndarray, native_um: float, target_um: float,
                         pad: tuple[int, int] = (0, 0), threads: int = 8) -> np.ndarray:
     """Exact (OpenCV) reader-grid input for one depth window.
@@ -69,7 +58,11 @@ def resample_window_cpu(volume: np.ndarray, positions: np.ndarray, native_um: fl
     from concurrent.futures import ThreadPoolExecutor
 
     positions = np.asarray(positions, dtype=np.float64)
-    _, height, width = volume.shape
+    depth, height, width = volume.shape
+    lo = np.floor(positions).astype(int)
+    hi = np.minimum(lo + 1, depth - 1)
+    frac = (positions - lo).astype(np.float32)
+    one_minus = 1 - frac
     pr, pc = (int(v) for v in pad)
     hp, wp = height + pr, width + pc
     nh, nw = resampled_shape(hp, wp, native_um, target_um)
@@ -77,12 +70,20 @@ def resample_window_cpu(volume: np.ndarray, positions: np.ndarray, native_um: fl
     out = np.empty((len(positions), nh, nw), np.uint8)
 
     def one(i: int) -> None:
-        plane = _depth_interp_numpy(volume, positions, i)
-        if pr or pc:
-            padded = np.zeros((hp, wp), np.float32)
-            padded[pr:, pc:] = plane
-            plane = padded
-        out[i] = np.clip(cv2.resize(plane, (nw, nh), interpolation=interp), 0, 255).astype(np.uint8)
+        # Interpolate directly into the (possibly padded) canvas. Keep the two float32
+        # products separate for exact rounding, with only a strip of the second one live.
+        plane = np.zeros((hp, wp), np.float32) if pr or pc else np.empty((hp, wp), np.float32)
+        pixels = plane[pr:, pc:]
+        np.multiply(np.asarray(volume[lo[i]]), one_minus[i], dtype=np.float32, out=pixels)
+        upper = np.asarray(volume[hi[i]])
+        for start in range(0, height, 128):
+            rows = slice(start, start + 128)
+            pixels[rows] += np.multiply(upper[rows], frac[i], dtype=np.float32)
+        del upper
+
+        resized = cv2.resize(plane, (nw, nh), interpolation=interp)
+        np.clip(resized, 0, 255, out=resized)
+        out[i] = resized
 
     with ThreadPoolExecutor(max(1, int(threads))) as pool:
         list(pool.map(one, range(len(positions))))
@@ -191,8 +192,10 @@ def mask_to_grid(mask: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     m = np.asarray(mask, dtype=bool)
     if m.shape == tuple(shape):
         return m
-    return cv2.resize(m.astype(np.uint8), (int(shape[1]), int(shape[0])),
-                      interpolation=cv2.INTER_NEAREST).astype(bool)
+    # OpenCV takes bytes. Nearest-neighbour copies them without arithmetic.
+    resized = cv2.resize(m.view(np.uint8), (int(shape[1]), int(shape[0])), interpolation=cv2.INTER_NEAREST)
+    # Normalize even noncanonical true bytes in place.
+    return np.not_equal(resized, 0, out=resized.view(bool))
 
 
 def crop_offsets(padded_shape: tuple[int, int], plain_shape: tuple[int, int],

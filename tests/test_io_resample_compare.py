@@ -98,6 +98,19 @@ def test_resample_padded_canvas_equals_physical_padding():
     assert R.crop_offsets(ours.shape[1:], R.resampled_shape(100, 150, 8.64, 9.6), (40, 200), 0.9) == (36, 180)
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("native,pad", [(2.4, (0, 0)), (12.0, (3, 5))])
+def test_resample_readonly_strided_volume(threads, native, pad):
+    vol = np.random.default_rng(7).integers(0, 256, size=(17, 259, 74), dtype=np.uint8)[:, :, ::-2]
+    vol.flags.writeable = False
+    pos = window_positions(len(vol), 0, 5, 9.6 / native)
+    padded = np.pad(vol, ((0, 0), (pad[0], 0), (pad[1], 0)))
+    ref = hecate_prep(padded, 8, 5, native, 9.6)
+    ours = R.resample_window_cpu(vol, pos, native, 9.6, pad=pad, threads=threads)
+    assert ours.dtype == np.uint8
+    np.testing.assert_array_equal(ours, ref)
+
+
 @pytest.mark.parametrize("native", [8.64, 9.362])
 def test_resample_gpu_close_to_cpu(native):
     rng = np.random.default_rng(3)
@@ -108,6 +121,29 @@ def test_resample_gpu_close_to_cpu(native):
     assert cpu.shape == gpu.shape
     assert np.abs(cpu - gpu).max() <= 1
     assert (cpu == gpu).mean() > 0.99
+
+
+@pytest.mark.parametrize("shape", [(3, 5), (21, 27)])
+def test_mask_to_grid_reuses_input_and_resize_buffers(monkeypatch, shape):
+    import cv2
+
+    # Include noncanonical true bytes and a read-only, strided input.
+    pixels = np.arange(120, dtype=np.uint8).reshape(10, 12) % 3 * 127
+    mask = pixels[::-1, ::2].view(bool)
+    mask.flags.writeable = False
+    resize = cv2.resize
+    expected = resize(mask.astype(np.uint8), shape[::-1], interpolation=cv2.INTER_NEAREST).astype(bool)
+    buffers = []
+
+    def capture(src, *args, **kwargs):
+        assert np.shares_memory(src, mask)
+        buffers.append(resize(src, *args, **kwargs))
+        return buffers[-1]
+
+    monkeypatch.setattr(cv2, "resize", capture)
+    result = R.mask_to_grid(mask, shape)
+    assert result.dtype == bool and np.shares_memory(result, buffers[0])
+    np.testing.assert_array_equal(result.view(np.uint8), expected.view(np.uint8))
 
 
 def test_to_render_grid_is_cv2_linear():
