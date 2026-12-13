@@ -55,22 +55,59 @@ def load_tifxyz(folder: str | os.PathLike) -> tuple[np.ndarray, np.ndarray, dict
     import tifffile
 
     d = Path(folder)
-    x = tifffile.imread(d / "x.tif").astype(np.float32)
-    y = tifffile.imread(d / "y.tif").astype(np.float32)
-    z = tifffile.imread(d / "z.tif").astype(np.float32)
+    # Copy each plane into the final array before decoding the next one.
+    for i, axis in enumerate("xyz"):
+        path = d / f"{axis}.tif"
+        with tifffile.TiffFile(path) as tif:
+            # imread defaults to the first series and returns palette indices unchanged.
+            if len(tif.series) != 1:
+                raise ValueError(f"{path}: expected one coordinate plane")
+            shape = tif.series[0].shape
+            if len(shape) != 2 or len(tif.pages) != 1:
+                raise ValueError(f"{path} has shape {shape}, expected a single 2D coordinate plane")
+            if i and shape != p.shape[:-1]:
+                raise ValueError(f"{path} has shape {shape}, expected {p.shape[:-1]} to match x.tif")
+            page = tif.pages[0]
+            if page.photometric == tifffile.PHOTOMETRIC.PALETTE or page.dtype.kind == "c":
+                raise ValueError(f"{path}: expected real coordinate values")
+            # A decoder can silently pad a truncated strip with zeros.
+            size = tif.filehandle.size
+            if any(offset + count > size for offset, count in zip(page.dataoffsets, page.databytecounts)):
+                raise ValueError(f"{path}: truncated coordinate data")
+            plane = tif.asarray()
+        if i == 0:
+            p = np.empty((*shape, 3), np.float32)
+        p[..., i] = plane
+        del plane
     meta = json.loads((d / "meta.json").read_text())
-    p = np.stack([x, y, z], -1)
-    valid = (x != -1) & np.isfinite(x) & ~((x == 0) & (y == 0) & (z == 0))
-    p[~valid] = np.nan
+    x, y, z = np.moveaxis(p, -1, 0)
+    # QuadSurface also discards extrapolated nodes at Z = 0 before rendering.
+    valid = (z > 0) & np.isfinite(z)
+    for coord in (x, y):
+        valid &= coord >= 0
+        valid &= np.isfinite(coord)
+    # Boolean indexing allocates two index arrays proportional to the number of holes.
+    np.copyto(p, np.nan, where=~valid[..., None])
     return p, valid, meta
 
 
 def vertex_normals(p: np.ndarray) -> np.ndarray:
     """``(P[r, c+1] - P[r, c-1]) x (P[r+1, c] - P[r-1, c])``; NaN on the border and next to missing nodes."""
     n = np.full(p.shape, np.nan, np.float32)
-    xv = p[1:-1, 2:] - p[1:-1, :-2]
-    yv = p[2:, 1:-1] - p[:-2, 1:-1]
-    n[1:-1, 1:-1] = np.cross(xv, yv)
+    h, w = p.shape[:2]
+    if h < 3 or w < 3:
+        return n
+    # Bound the difference and cross-product buffers even on very wide meshes.
+    rows = max(1, 65536 // (w - 2))
+    for top in range(1, h - 1, rows):
+        bottom = min(top + rows, h - 1)
+        for left in range(1, w - 1, 65536):
+            right = min(left + 65536, w - 1)
+            # Include one neighbor on each side of the block for centered differences.
+            block = p[top - 1:bottom + 1, left - 1:right + 1]
+            xv = block[1:-1, 2:] - block[1:-1, :-2]
+            yv = block[2:, 1:-1] - block[:-2, 1:-1]
+            n[top:bottom, left:right] = np.cross(xv, yv)
     return n
 
 
@@ -84,18 +121,43 @@ def surface_at_pixels(p: np.ndarray, n: np.ndarray, rows: np.ndarray, cols: np.n
     s = grid_scale / render_scale
     gr = (rows.astype(np.float64) + pix_off) * s
     gc = (cols.astype(np.float64) + pix_off) * s
-    GR, GC = np.meshgrid(gr, gc, indexing="ij")
-    r0 = np.floor(GR).astype(np.int64)
-    c0 = np.floor(GC).astype(np.int64)
-    fr = (GR - r0)[..., None]
-    fc = (GC - c0)[..., None]
+    return _interpolate_grid(p, n, gr, gc)
+
+
+def _interpolate_grid(p: np.ndarray, n: np.ndarray, gr: np.ndarray, gc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    # Keep the four bilinear gathers and their float64 products to one strip.
+    if gr.size * gc.size <= 65536:
+        return _sample_grid(p, n, gr, gc)
+    gr, gc = gr.ravel(), gc.ravel()
+    pts = np.empty((gr.size, gc.size, 3), np.float32)
+    nrm = np.empty_like(pts)
+    # Avoid a nearly full-size temporary for grids just above the cutoff.
+    strip_rows = max(1, min(65536 // gc.size, (gr.size + 1) // 2))
+    for i in range(0, gr.size, strip_rows):
+        rs = slice(i, i + strip_rows)
+        # A single scanline can itself exceed the block limit.
+        for j in range(0, gc.size, 65536):
+            cs = slice(j, j + 65536)
+            pts[rs, cs], nrm[rs, cs] = _sample_grid(p, n, gr[rs], gc[cs])
+    return pts, nrm
+
+
+def _sample_grid(p: np.ndarray, n: np.ndarray, gr: np.ndarray, gc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    # Broadcast the row and column indices only when gathering positions and normals.
+    GR, GC = np.meshgrid(gr, gc, indexing="ij", sparse=True)
     h, w = p.shape[:2]
-    ok = (r0 >= 0) & (c0 >= 0) & (r0 + 1 < h) & (c0 + 1 < w)
-    r0c = np.clip(r0, 0, h - 2)
-    c0c = np.clip(c0, 0, w - 2)
-    p00, p01 = p[r0c, c0c], p[r0c, c0c + 1]
-    p10, p11 = p[r0c + 1, c0c], p[r0c + 1, c0c + 1]
-    pts = (p00 * (1 - fr) * (1 - fc) + p01 * (1 - fr) * fc + p10 * fr * (1 - fc) + p11 * fr * fc).astype(np.float32)
+    # At the last node use the final cell with weight one, never extrapolate.
+    ok = (GR >= 0) & (GC >= 0) & (GR <= h - 1) & (GC <= w - 1) & (h >= 2) & (w >= 2)
+    r0c = np.clip(np.floor(GR).astype(np.int64), 0, h - 2)
+    c0c = np.clip(np.floor(GC).astype(np.int64), 0, w - 2)
+    fr = (GR - r0c)[..., None]
+    fc = (GC - c0c)[..., None]
+    # Accumulate one corner at a time in the original order, rounding only at the end.
+    pts = p[r0c, c0c] * (1 - fr) * (1 - fc)
+    pts += p[r0c, c0c + 1] * (1 - fr) * fc
+    pts += p[r0c + 1, c0c] * fr * (1 - fc)
+    pts += p[r0c + 1, c0c + 1] * fr * fc
+    pts = pts.astype(np.float32)
     rn = np.clip(np.rint(GR).astype(np.int64), 0, h - 1)
     cn = np.clip(np.rint(GC).astype(np.int64), 0, w - 1)
     nrm = n[rn, cn].astype(np.float32)
