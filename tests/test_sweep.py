@@ -204,6 +204,78 @@ def test_v8in_grid_and_count_stitching(tmp_path):
     assert np.array_equal(fixed, ref_fix)
 
 
+@pytest.mark.parametrize("pad", [0, 64])
+def test_run_map_keeps_only_compact_host_storage(tmp_path, monkeypatch, pad):
+    # Even a contiguous view can still own all the rows above the crop.
+    cfg = SweepConfig(depths=[0], phases=((pad, 0),))
+    sweep = Sweep(surface_of(synthetic_volume(h=1, w=31)), tmp_path, cfg, device="cpu")
+    spec = fake_spec()
+    phase = torch.linspace(0, 1, (pad + 1) * 31).reshape(-1, 31)[pad:]
+    before = phase.clone()
+    monkeypatch.setattr(sweep, "phase_map", lambda *args: (phase, 1))
+    calibrate = sweep.calibrate
+
+    def check(reader, raw):
+        assert np.shares_memory(raw, phase.numpy()) == (pad == 0)
+        return calibrate(reader, raw)
+
+    monkeypatch.setattr(sweep, "calibrate", check)
+    rec = sweep.run_map(spec, spec.load(None, sweep.device), 0, "reverse")
+    assert torch.equal(phase, before)
+    assert np.array_equal(iox.read_tif(tmp_path / rec.files["map"]), before.numpy())
+
+
+def test_run_map_releases_phases_before_calibration(tmp_path, monkeypatch):
+    import weakref
+
+    cfg = SweepConfig(depths=[0], phases=((0, 0), (8, 0)), phase_merge="mean", keep_phases=True)
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, cfg, device="cpu")
+    spec = fake_spec()
+    phases = []
+    merge, calibrate = sweep.merge, sweep.calibrate
+
+    def record(reader, maps):
+        phases.extend(weakref.ref(m) for m in maps)
+        return merge(reader, maps)
+
+    def check(reader, raw):
+        assert len(phases) == 2 and all(ref() is None for ref in phases)
+        return calibrate(reader, raw)
+
+    monkeypatch.setattr(sweep, "merge", record)
+    monkeypatch.setattr(sweep, "calibrate", check)
+    sweep.run_map(spec, spec.load(None, sweep.device), 0, "reverse")
+
+
+@pytest.mark.parametrize("storage", [None, "u8_floor", "u8_round"])
+def test_calibration_reuses_clipped_map(tmp_path, monkeypatch, storage):
+    sweep = Sweep(surface_of(synthetic_volume(h=2, w=4)), tmp_path, SweepConfig(depths=[0]), device="cpu")
+    spec = fake_spec(calibration="label_smoothing_0.5", storage=storage)
+    raw = np.array([[-1, 0, 0.25, 0.5], [0.501, 0.75, 1, 2]], dtype=np.float32)
+    raw.flags.writeable = False
+    expected = np.clip(raw, 0, 1)
+    if storage:
+        scaled = expected * 255
+        q = np.rint(scaled) if storage == "u8_round" else np.floor(scaled)
+        expected = np.clip((q - 64) / 128, 0, 1)
+    else:
+        expected = np.clip((expected - 0.25) / 0.5, 0, 1)
+
+    clip = np.clip
+    buffers = []
+
+    def record_clip(*args, **kwargs):
+        result = clip(*args, **kwargs)
+        buffers.append(result)
+        return result
+
+    monkeypatch.setattr(np, "clip", record_clip)
+    result = sweep.calibrate(spec, raw)
+    assert np.array_equal(result, expected)
+    assert not np.shares_memory(result, raw)
+    assert result is buffers[0]  # no second float32 plane on the native grid
+
+
 def test_label_smoothing_calibration_and_storage_emulation(tmp_path):
     vol = synthetic_volume(8)
     cfg = SweepConfig(depths=[0], orientations=("reverse",), mode="exact", reference_storage=True)

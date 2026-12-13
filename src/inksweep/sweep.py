@@ -562,22 +562,22 @@ class Sweep:
     # ------------------------------------------------------------------ calibration and writing
     def calibrate(self, spec: ReaderSpec, m_model: np.ndarray) -> np.ndarray:
         """Contract map (float32 [0, 1], render grid) from a blended reader-grid map; docs/guide.md, "Map values"."""
+        # Clip into a private float32 plane so calibration can reuse it without changing the raw map.
         m = np.clip(np.asarray(m_model, dtype=np.float32), 0, 1)
         emulate = self.cfg.reference_storage and spec.reference_storage is not None
         if emulate:
-            if spec.reference_storage == "u8_floor":
-                q = (m * np.float32(255)).astype(np.uint8)          # villa: probability *= 255; astype(uint8)
-            else:
-                q = np.rint(m * np.float32(255)).astype(np.uint8)   # Hecate: rint(prob.clip(0, 1) * 255)
-            if spec.calibration == "label_smoothing_0.5":
-                u = np.clip((q.astype(np.float32) - 64.0) / 128.0, 0, 1)
-            else:
-                u = q.astype(np.float32) / 255.0
-        elif spec.calibration == "label_smoothing_0.5":
-            u = np.clip((m - np.float32(0.25)) / np.float32(0.5), 0, 1)
-        else:
-            u = m
-        return to_render_grid(u.astype(np.float32), (self.H, self.W))
+            m *= 255.0
+            if spec.reference_storage == "u8_round":
+                np.rint(m, out=m)  # Hecate rounds, villa truncates on conversion to uint8
+            m[...] = m.astype(np.uint8)
+
+        if spec.calibration == "label_smoothing_0.5":
+            m -= 64.0 if emulate else 0.25
+            m /= 128.0 if emulate else 0.5
+            np.clip(m, 0, 1, out=m)
+        elif emulate:
+            m /= 255.0
+        return to_render_grid(m, (self.H, self.W))
 
     def merge(self, spec: ReaderSpec, maps: list[torch.Tensor]) -> torch.Tensor:
         if len(maps) == 1:
@@ -610,8 +610,12 @@ class Sweep:
         with self._stage("blend"):
             merged_gpu = self.merge(spec, maps)
         with self._stage("storage"):
-            merged = merged_gpu.cpu().numpy().astype(np.float32)
-            del merged_gpu
+            del maps, m  # release both the list and the last phase before the host transfer
+            host = merged_gpu.cpu()
+            # Reuse a compact float32 plane, but don't keep a padded canvas alive through a crop.
+            padded = host.untyped_storage().nbytes() > host.nbytes
+            merged = host.numpy().astype(np.float32, order="C", copy=padded)
+            del merged_gpu, host
             files = {}
             if cfg.keep_raw:
                 files["raw"] = str(iox.write_tif(self.raw_path(spec, side, d), merged).relative_to(self.out))
