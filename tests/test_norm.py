@@ -96,6 +96,50 @@ def test_mixed_batch_and_fallback_count():
     assert norm.n_fallback >= 2                       # mostly_zero and constant take the fallback branch
 
 
+@pytest.mark.parametrize("threads", [1, 2])
+def test_cpu_fallback_reuses_centered_strided_rows(monkeypatch, threads):
+    from inksweep.readers import norm
+
+    rng = np.random.default_rng(7)
+    kinds = ["mostly_zero", "uniform", "constant", "ct", "mostly_zero"]
+    data = np.stack([patches(rng, (5, 16, 32), k) for k in kinds], axis=1)
+    batch = data.swapaxes(0, 1)[..., 1::2]
+    before = batch.copy()
+    expected = np.stack([villa_normalize_robust(row) for row in batch])
+
+    def unexpected_reference(*args):
+        pytest.fail("CPU fallback repeated the full normalization")
+
+    monkeypatch.setattr(norm, "normalize_robust_reference", unexpected_reference)
+    normaliser = RobustMadGPU(batch[0].size)
+    normaliser.threads = threads
+    got = normaliser(torch.from_numpy(batch)).numpy()
+    assert normaliser.n_fallback == 3
+    assert np.array_equal(got, expected)
+    assert np.array_equal(batch, before)
+
+
+def test_cpu_normalisation_reuses_float_conversion(monkeypatch):
+    rng = np.random.default_rng(8)
+    batch = torch.from_numpy(np.stack([patches(rng, (5, 32, 32), kind) for kind in KINDS], axis=1)).transpose(0, 1)
+    before = batch.clone()
+    convert = torch.Tensor.to
+    converted = []
+
+    def track(t, *args, **kwargs):
+        result = convert(t, *args, **kwargs)
+        if t is batch and result.dtype == torch.float32:
+            converted.append(result)
+        return result
+
+    monkeypatch.setattr(torch.Tensor, "to", track)
+    result = RobustMadGPU(batch[0].numel())(batch)
+    assert len(converted) == 1 and result is converted[0]
+    assert torch.equal(batch, before)
+    assert result.stride() == batch.stride()
+    assert np.array_equal(result.numpy(), np.stack([villa_normalize_robust(row.numpy()) for row in batch]))
+
+
 def test_against_installed_villa():
     norm_mod = pytest.importorskip("vesuvius.image_proc.intensity.normalization")
     rng = np.random.default_rng(4)
