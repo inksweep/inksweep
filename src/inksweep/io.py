@@ -201,34 +201,84 @@ def load_phase_mask(spec: str, shape: tuple[int, int]) -> np.ndarray:
     * ``npz:PATH[:VALUES[:NODE_PX]]``: a node-source file as written by ``build_concat.py`` (array ``source`` per
       mesh node); pixels of nodes whose source is in ``VALUES`` (default ``1,4``: the w047 half and its transition
       strip in the PHerc. 343 segment) are True; one node covers ``NODE_PX`` x ``NODE_PX`` pixels (default 20);
-    * ``npy:PATH``: a boolean (or 0/1) array of the render shape;
-    * ``tif:PATH``: non-zero pixels of an image of the render shape.
+    * ``npy:PATH``: a boolean or finite numeric array of the render shape;
+    * ``tif:PATH``: one image of the render shape. Use the stored samples or palette indices.
+
+    For NPY and TIFF masks, zero selects the first phase and nonzero values select the second.
     """
     kind, _, rest = spec.partition(":")
     h, w = (int(v) for v in shape)
     if kind == "npz":
         parts = rest.split(":")
+        if len(parts) > 3:
+            raise ValueError("expected phase mask npz:PATH[:VALUES[:NODE_PX]]")
         path = parts[0]
         values = tuple(int(v) for v in parts[1].split(",")) if len(parts) > 1 and parts[1] else (1, 4)
         node_px = int(parts[2]) if len(parts) > 2 else 20
-        source = np.load(path)["source"]
-        px = np.repeat(np.repeat(source, node_px, 0), node_px, 1)
-        mask = np.isin(px, values)
+        if node_px <= 0:
+            raise ValueError("node pixel size must be positive")
+        archive = np.load(path)
+        if isinstance(archive, np.ndarray):
+            raise ValueError(f"phase mask needs an NPZ archive: {path}")
+        with archive:
+            try:
+                source = archive["source"]
+            except KeyError as exc:
+                raise ValueError(f"phase mask archive must contain a source array: {path}") from exc
+        if not isinstance(source, np.ndarray) or source.ndim != 2:
+            raise ValueError(f"phase mask source must be two-dimensional: {path}")
+        if source.dtype.kind not in "buifc":
+            raise ValueError(f"{path}: expected numeric phase mask source values, got {source.dtype}")
+
+        # Select nodes before expanding. Clip the last row and column to the render.
+        hh, ww = min(h, source.shape[0] * node_px), min(w, source.shape[1] * node_px)
+        node_px = min(node_px, max(hh, ww, 1))
+        rows = np.arange(0, hh, node_px)
+        cols = np.arange(0, ww, node_px)
+        visible = source[:rows.size, :cols.size]
+        # NaN and infinity never match a source ID and would silently select the first phase.
+        if visible.dtype.kind in "fc" and not np.isfinite(visible).all():
+            raise ValueError(f"{path}: phase mask contains non-finite source values")
+        nodes = np.isin(visible, values)
+        mask = nodes.repeat(np.minimum(node_px, ww - cols), axis=1)
+        mask = mask.repeat(np.minimum(node_px, hh - rows), axis=0)
+        if mask.shape == (h, w):
+            return mask
         out = np.zeros((h, w), bool)
-        hh, ww = min(h, mask.shape[0]), min(w, mask.shape[1])
-        out[:hh, :ww] = mask[:hh, :ww]
+        out[:hh, :ww] = mask
         return out
     if kind == "npy":
-        mask = np.load(rest).astype(bool)
+        mask = np.load(rest)
+        if not isinstance(mask, np.ndarray):
+            mask.close()
+            raise ValueError(f"phase mask needs an NPY array: {rest}")
     elif kind == "tif":
         import tifffile
 
-        mask = tifffile.imread(rest) != 0
+        with tifffile.TiffFile(rest) as tif:
+            if len(tif.pages) != 1 or len(tif.series) != 1:
+                raise ValueError(f"{rest}: expected a single phase mask image")
+            if tif.series[0].shape != (h, w):
+                raise ValueError(f"{rest}: phase mask {tif.series[0].shape} != render {(h, w)}")
+            # A short strip padded with zeros silently selects the first phase.
+            page = tif.pages[0]
+            size = tif.filehandle.size
+            if any(offset + count > size for offset, count in zip(page.dataoffsets, page.databytecounts)):
+                raise ValueError(f"{rest}: truncated TIFF phase mask")
+            mask = tif.asarray()
     else:
         raise ValueError(f"unknown phase-mask spec {spec!r} (npz:, npy: or tif:)")
     if mask.shape != (h, w):
         raise ValueError(f"phase mask {mask.shape} != render {(h, w)}")
-    return mask
+    if mask.dtype.kind not in "buifc":
+        raise ValueError(f"{rest}: expected a numeric phase mask, got {mask.dtype}")
+    if mask.dtype.kind in "fc":
+        # NaN and infinities are truthy. Reuse the finite check as the output buffer.
+        selected = np.isfinite(mask)
+        if not selected.all():
+            raise ValueError(f"{rest}: phase mask contains non-finite values")
+        return np.not_equal(mask, 0, out=selected)
+    return mask.astype(bool, copy=False)
 
 
 # ----------------------------------------------------------------------------------------------- outputs
