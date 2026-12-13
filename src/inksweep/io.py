@@ -70,14 +70,20 @@ class SurfaceVolume:
 
     def iter_row_blocks(self, block: int = 256) -> Iterator[tuple[int, np.ndarray]]:
         """``(row0, uint8 block (L, rows, W))`` over the whole volume."""
-        for r0 in range(0, self.height, block):
-            yield r0, self.read(rows=(r0, min(self.height, r0 + block)))
+        rows = range(0, self.height, block)
+        if rows.step < 0:
+            raise ValueError("block must be positive")
+        # range normalizes NumPy steps to Python integers, so the end row cannot wrap.
+        for r0 in rows:
+            yield r0, self.read(rows=(r0, min(rows.stop, r0 + rows.step)))
 
     def valid_mask(self, block: int = 256) -> np.ndarray:
         """Pixels with CT data in every layer (``all layers > 0``), the PHerc. 343 recipe's valid rule."""
         valid = np.zeros((self.height, self.width), bool)
         for r0, blk in self.iter_row_blocks(block):
-            valid[r0:r0 + blk.shape[1]] = (blk > 0).all(0)
+            # Blocks are uint8. Reduce directly into the mask without a 3D boolean copy.
+            blk.all(axis=0, out=valid[r0:r0 + blk.shape[1]])
+            del blk  # Release the decoded block before advancing the iterator.
         return valid
 
 

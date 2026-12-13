@@ -10,7 +10,7 @@ the blind side is shown with the reading side's statistics, never its own.
   ``sd = sqrt(max(E[v^2] - mean^2, 0)) + 1e-6``);
 * ensemble: mean of the models' z-scores ``(map - mean) / sd`` (float32, summed in recipe order); one ensemble stretch
   ``p1 .. p99.5`` over a fixed grid (every 8th row and column, from 4) of valid pixels at every depth where all
-  models exist;
+  models exist. If the grid misses all valid pixels, shift it to include the first valid pixel;
 * CT: layer ``L//2 + d``, one stretch ``p1 .. p99.5`` of the valid pixels of layers ``L//2 - 15 .. L//2 + 15``;
 * images: ``uint8(clip((x - lo) / (hi - lo), 0, 1) * 255)``, invalid pixels black, reading orientation = rotated
   180 degrees (configurable).
@@ -36,6 +36,7 @@ from .tiling import depth_tag
 P_LO, P_HI = 1.0, 99.5
 FINE = 65536
 SUB = 8
+DISPLAY_ROWS = 64
 # the recipe's short names in its stats.json / image names
 RECIPE_NAMES = {"dnative": "dnative", "hecate": "hecate", "ink9_s42": "ink9-42", "ink9_s43": "ink9-43"}
 STYLES = {"dimmed-ct": dict(color=(255, 235, 120), alpha=0.9, threshold=0.35, full=0.75, ct_dim=0.45),
@@ -57,19 +58,44 @@ def pct_hist(hist: np.ndarray, values: np.ndarray, qs: Sequence[float]) -> list[
     return out
 
 
+def _add_reader_histogram(hist: np.ndarray, values: np.ndarray, villa: bool) -> None:
+    """Bound the integer bin indices without splitting the floating-point sums."""
+    block = 65536
+    for start in range(0, values.size, block):
+        part = values[start:start + block]
+        if villa:
+            indices = np.rint(part * 128).astype(np.int64)
+        else:
+            indices = (part * FINE).astype(np.int64)
+            np.minimum(indices, FINE - 1, out=indices)
+        hist += np.bincount(indices, minlength=hist.size)[:hist.size]
+
+
+def _stretch8(m: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    return (np.clip((m - lo) / max(hi - lo, 1e-9), 0, 1) * 255).astype(np.uint8)
+
+
 def to8(m: np.ndarray, lo: float, hi: float, valid: np.ndarray, flip: tuple[bool, bool]) -> np.ndarray:
     """Recipe ``to8``: stretch, clip, 8 bit (truncating), invalid black, then the display flips (ud, lr)."""
-    b = (np.clip((m - lo) / max(hi - lo, 1e-9), 0, 1) * 255).astype(np.uint8)
-    b[~valid] = 0
-    return orient(b, flip)
+    out = np.empty(m.shape, np.uint8)
+    dest = _flip_view(out, flip)
+    for row in range(0, len(m), DISPLAY_ROWS):
+        rows = slice(row, row + DISPLAY_ROWS)
+        dest[rows] = _stretch8(m[rows], lo, hi)
+        dest[rows][~valid[rows]] = 0
+    return out
 
 
-def orient(a: np.ndarray, flip: tuple[bool, bool]) -> np.ndarray:
+def _flip_view(a: np.ndarray, flip: tuple[bool, bool]) -> np.ndarray:
     if flip[0]:
         a = a[::-1]
     if flip[1]:
         a = a[:, ::-1]
-    return np.ascontiguousarray(a)
+    return a
+
+
+def orient(a: np.ndarray, flip: tuple[bool, bool]) -> np.ndarray:
+    return np.ascontiguousarray(_flip_view(a, flip))
 
 
 def parse_flip(orientation: str) -> tuple[bool, bool]:
@@ -102,16 +128,22 @@ def _ct_stats(surface: iox.SurfaceVolume, write_depths: Sequence[int]) -> tuple[
     lo_l, hi_l = max(0, mid - 15), min(surface.n_layers - 1, mid + 15)
     valid = np.zeros((surface.height, surface.width), bool)
     hist = np.zeros(256, np.int64)
-    layers: dict[int, list[np.ndarray]] = {}
+    ct = {d: np.empty(valid.shape, dtype=np.uint8) for d in write_depths}
     for r0, blk in surface.iter_row_blocks(128):
-        g = (blk > 0).all(0)
-        valid[r0:r0 + blk.shape[1]] = g
-        sel = blk[lo_l:hi_l + 1]
-        hist += np.bincount(sel[:, g].ravel(), minlength=256)
-        for d in write_depths:
-            layers.setdefault(d, []).append(blk[mid + d])
+        r1 = r0 + blk.shape[1]
+        g = valid[r0:r1]
+        blk.all(axis=0, out=g)
+        # bincount widens its input to platform integers. Feed it one
+        # layer at a time instead of all 31 layers of the CT window.
+        dense = g.all()
+        for i in range(lo_l, hi_l + 1):
+            hist += np.bincount(blk[i].ravel() if dense else blk[i][g], minlength=256)
+        for d, layer in ct.items():
+            layer[r0:r1] = blk[mid + d]
+        del blk  # Release the decoded block before reading the next one.
+    if not valid.any():
+        raise ValueError(f"{surface.name}: surface contains no valid pixels")
     ct_lo, ct_hi = pct_hist(hist, np.arange(256, dtype=float), [P_LO, P_HI])
-    ct = {d: np.concatenate(v, axis=0) for d, v in layers.items()}
     return valid, [ct_lo, ct_hi], dict(ct=ct, layers=[lo_l, hi_l], mid=mid)
 
 
@@ -121,9 +153,12 @@ def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig
     flip = parse_flip(cfg.orientation)
     h, w = surface.height, surface.width
     valid, (ct_lo, ct_hi), ctx = _ct_stats(surface, sorted(set(cfg.write_depths) | {cfg.display_depth}))
-    sub = np.zeros_like(valid)
-    sub[SUB // 2::SUB, SUB // 2::SUB] = True
-    sub &= valid
+    grid = np.s_[SUB // 2::SUB, SUB // 2::SUB]
+    if not valid[grid].any():
+        # Keep the sampling stride, shifting its phase to include a valid pixel.
+        row, col = np.unravel_index(valid.argmax(), valid.shape)
+        grid = np.s_[row % SUB::SUB, col % SUB::SUB]
+    grid_valid = valid[grid]
     stats: dict = dict(surface=surface.name, H=h, W=w, valid_px=int(valid.sum()),
                        ct=dict(p1=ct_lo, p99_5=ct_hi, layers=ctx["layers"]), models={})
     subs: dict[str, np.ndarray] = {}
@@ -141,15 +176,14 @@ def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig
             if m.shape != (h, w):
                 raise ValueError(f"{p}: shape {m.shape} != surface {(h, w)}")
             v = m[valid]
-            if villa:
-                hist += np.bincount(np.rint(v * 128).astype(np.int64), minlength=129)[:129]
-            else:
-                hist += np.bincount(np.minimum((v * FINE).astype(np.int64), FINE - 1), minlength=FINE)
+            sv.append(m[grid][grid_valid])
+            del m  # Release the full map before allocating the float64 squares.
+            _add_reader_histogram(hist, v, villa)
             s1 += float(v.sum(dtype=np.float64))
             s2 += float(np.square(v, dtype=np.float64).sum())
             n += v.size
-            sv.append(m[sub].astype(np.float32))
             ds.append(d)
+            del v
         if not ds:
             stats["models"][model] = dict(depths=[])
             continue
@@ -198,26 +232,38 @@ def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig
                                   to8(m, s["p1"], s["p99_5"], valid, flip))
                 if ens.get("p1") is not None and model in ens["models"]:
                     zc = (m - s["mean"]) / s["sd"]
-                    acc = zc if acc is None else acc + zc
+                    if acc is None:
+                        acc = zc
+                    else:
+                        acc += zc
                     nmod += 1
+                    del zc
+                del m
             if ens.get("p1") is None or acc is None or nmod != len(ens["models"]):
                 continue
-            e = (acc / nmod).astype(np.float32)
+            # The first z-score owns its buffer, so the mean can reuse it.
+            e = acc
+            e /= nmod
+            del acc
             e_store = np.where(valid, e, np.float32(0))
             edir = out / "ink" / "ensemble" if side == "reading" else out / "ink" / "ensemble" / "blind"
             iox.write_tif(edir / f"{depth_tag(d)}.tif", e_store)
             if cfg.grey:
                 iox.write_png(out / "ink" / "grey" / f"{surface.name}__ensemble{suffix}__d{d:+03d}.png",
                               to8(e, ens["p1"], ens["p99_5"], valid, flip))
+            del e_store
             if side == "reading":
-                u = np.clip((e - ens["p1"]) / max(ens["p99_5"] - ens["p1"], 1e-9), 0, 1).astype(np.float32)
-                u[~valid] = 0
                 if d == cfg.display_depth:
+                    u = np.clip((e - ens["p1"]) / max(ens["p99_5"] - ens["p1"], 1e-9), 0, 1)
+                    u[~valid] = 0
                     iox.write_tif(out / "ink" / "ensemble.tif", u)
+                    del u
                 if d in cfg.write_depths or d == cfg.display_depth:
                     preview = overlay(ct, ct_lo, ct_hi, e, ens["p1"], ens["p99_5"], valid, flip, cfg, d,
                                       len(ens["models"]))
                     iox.write_png(out / "ink" / f"preview_{depth_tag(d)}.png", preview)
+                    del preview
+            del e
     # stats.json under the recipe's model names (dnative, hecate, ink9-42, ink9-43), so that the recipe's
     # make_submission_image.py can read it with --ink-stats
     out_stats = dict(stats)
@@ -233,31 +279,30 @@ def overlay(ct: np.ndarray, ct_lo: float, ct_hi: float, e: np.ndarray, e_lo: flo
     import cv2
 
     st = STYLES[cfg.style]
-    ct_u8 = (np.clip((ct - ct_lo) / max(ct_hi - ct_lo, 1e-9), 0, 1) * 255).astype(np.uint8)
-    ct_u8[~valid] = 0
-    ink_u8 = (np.clip((e - e_lo) / max(e_hi - e_lo, 1e-9), 0, 1) * 255).astype(np.uint8)
-    ink_u8[~valid] = 0
-    v = valid
     if cfg.area is not None:
         x0, y0, x1, y1 = cfg.area
-        ct_u8, ink_u8, v = ct_u8[y0:y1, x0:x1], ink_u8[y0:y1, x0:x1], v[y0:y1, x0:x1]
-    ct_r, ink_r, v_r = orient(ct_u8, flip), orient(ink_u8, flip), orient(v, flip)
-    img = np.repeat(ct_r[..., None], 3, -1).astype(np.float32)
-    if st["ct_dim"] != 1.0:
-        img *= np.float32(st["ct_dim"])
-    u = ink_r.astype(np.float32) / 255.0
-    alpha = st["alpha"] * np.clip((u - st["threshold"]) / max(st["full"] - st["threshold"], 1e-6), 0, 1)
+        ct = ct[y0:y1, x0:x1]
+        e = e[y0:y1, x0:x1]
+        valid = valid[y0:y1, x0:x1]
+    # Write raw rows through a flipped view of the panel. Keep the caption upright.
+    h, w = ct.shape
+    margin = 70
+    canvas = np.full((h + margin, w, 3), 24, np.uint8)
+    panel = _flip_view(canvas[:h], flip)
     r, g, b = st["color"]
-    col = np.broadcast_to(np.array([b, g, r], np.float32), img.shape)
-    img = img * (1 - alpha[..., None]) + col * alpha[..., None]
-    img[~v_r] = 0
-    panel = np.clip(np.rint(img), 0, 255).astype(np.uint8)
+    col = np.array([b, g, r], np.float32)
+    for row in range(0, h, DISPLAY_ROWS):
+        rows = slice(row, row + DISPLAY_ROWS)
+        grey = _stretch8(ct[rows], ct_lo, ct_hi).astype(np.float32)
+        grey *= np.float32(st["ct_dim"])
+        u = _stretch8(e[rows], e_lo, e_hi).astype(np.float32) / 255.0
+        alpha = st["alpha"] * np.clip((u - st["threshold"]) / max(st["full"] - st["threshold"], 1e-6), 0, 1)
+        img = (grey * (1 - alpha))[..., None] + col * alpha[..., None]
+        img[~valid[rows]] = 0
+        panel[rows] = np.clip(np.rint(img), 0, 255)
     # bottom margin with a 1 cm scale bar and a one-line caption
     vox = cfg.voxel_um or 0.0
-    margin = 70
-    canvas = np.full((panel.shape[0] + margin, panel.shape[1], 3), 24, np.uint8)
-    canvas[:panel.shape[0]] = panel
-    y = panel.shape[0] + 20
+    y = h + 20
     if vox > 0:
         bar = int(round(10000.0 / vox))
         x0b = 20
