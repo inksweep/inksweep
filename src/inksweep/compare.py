@@ -7,7 +7,8 @@ The PHerc. 343 recipe stores villa maps as ``<name>__<model>__L66s<s>[_reverse].
 
 :func:`compare` quantises inksweep's raw maps with the reference's own rule and compares them with the reference files
 in those 8-bit units: Pearson r, the largest absolute difference (in units of 1/255), the share of equal pixels.
-A map passes when ``r >= r_min`` and ``max_abs_diff <= max_diff`` (exact mode: 0.9999 and 1/255; fast mode: 0.999).
+Both thresholds must be finite. A map passes when ``r >= r_min`` and ``max_abs_diff <= max_diff``
+(exact mode: 0.9999 and 1/255; fast mode: 0.999).
 :func:`export_reference` writes inksweep maps under the reference names, so the recipe's own ``ensemble_maps.py`` and
 ``make_submission_image.py`` can be run on them unchanged.
 
@@ -18,13 +19,21 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from itertools import combinations
+from operator import index
+from os.path import samestat
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional, Sequence
+from unicodedata import normalize
 
 import numpy as np
 
 from . import io as iox
+from ._paths import check_publication
 from .tiling import depth_tag
 
 #: inksweep reader name -> the recipe's model key in file names
@@ -32,7 +41,68 @@ REFERENCE_KEYS = {"dnative": "dnative", "ink9_s42": "hybrid_3d2d-seed42", "ink9_
                   "hecate": "hecate", "readerv2": "readerv2", "readerv3": "readerv3", "d9v4c": "d9v4c"}
 
 
+def _check_storage(storage: str) -> None:
+    if not isinstance(storage, str) or storage not in ("u8_floor", "u8_round"):
+        raise ValueError(f"reference storage must be 'u8_floor' or 'u8_round', got {storage!r}")
+
+
+def _validate_reference_selection(readers: Sequence[str], depths: Sequence[int],
+                                  orientations: Sequence[str], reading: str,
+                                  storages: Optional[dict]) -> list[int]:
+    """Validate the selection and return plain integer offsets for recipe arithmetic."""
+    sides = ("forward", "reverse")
+    if reading not in sides:
+        raise ValueError("reading must be forward or reverse")
+    if (isinstance(orientations, str) or any(o not in sides for o in orientations)
+            or len(set(orientations)) != len(orientations)):
+        raise ValueError("orientations must be a sequence of distinct forward or reverse entries")
+    # depth_tag truncates floats, whereas reference_name uses the original
+    # offset. Use one integer for both and avoid narrow NumPy arithmetic.
+    offsets = []
+    try:
+        if isinstance(depths, str):
+            raise TypeError
+        for d in depths:
+            if isinstance(d, (bool, np.bool_)):
+                raise TypeError
+            offsets.append(index(d))
+    except TypeError:
+        raise ValueError("depths must be a sequence of integer offsets") from None
+    if len(set(offsets)) != len(offsets):
+        raise ValueError("depths must be a sequence of distinct offsets")
+    if isinstance(readers, str):
+        raise ValueError("readers must be a sequence of names, not a single string")
+
+    if storages is not None and not isinstance(storages, Mapping):
+        raise ValueError("storages must map reader names to reference storage rules")
+
+    # A plugin can use a recipe key directly, so distinct names may target the same files.
+    seen: dict[str, str] = {}
+    for reader in readers:
+        key = REFERENCE_KEYS.get(reader, reader)
+        if key in seen:
+            raise ValueError(f"readers {seen[key]!r} and {reader!r} share reference key {key!r}")
+        seen[key] = reader
+        if storages is not None and reader in storages:
+            _check_storage(storages[reader])
+    return offsets
+
+
+def _layer_count(value: int) -> int:
+    # NumPy integers can wrap when applying the recipe offset.
+    try:
+        if not isinstance(value, (bool, np.bool_)):
+            count = index(value)
+            if count > 0:
+                return count
+    except TypeError:
+        pass
+    raise ValueError("n_layers must be a positive integer")
+
+
 def reference_name(name: str, reader: str, orientation: str, d: int, n_layers: int = 66) -> str:
+    n_layers = _layer_count(n_layers)
+    d = index(d)
     rev = "_reverse" if orientation == "reverse" else ""
     key = REFERENCE_KEYS.get(reader, reader)
     if reader.startswith("hecate"):
@@ -40,23 +110,128 @@ def reference_name(name: str, reader: str, orientation: str, d: int, n_layers: i
     return f"{name}__{key}__L{n_layers}s{n_layers // 2 + d - 8}{rev}.tif"
 
 
+def _check_reference_aliases(out: Path, directory: Path, name: str, readers: Sequence[str],
+                             depths: Sequence[int], orientations: Sequence[str], reading: str,
+                             n_layers: int, *, exporting: bool) -> None:
+    """Check similar recipe keys against the filesystem that holds the references."""
+    groups: dict[str, list[str]] = {}
+    for reader in readers:
+        key = normalize("NFD", REFERENCE_KEYS.get(reader, reader)).casefold()
+        groups.setdefault(key, []).append(reader)
+
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        for orientation in orientations:
+            side = "reading" if orientation == reading else "blind"
+            for d in depths:
+                paths = [directory / reference_name(name, reader, orientation, d, n_layers)
+                         for reader in group
+                         if (out / "ink" / reader / "raw" / side / f"{depth_tag(d)}.tif").is_file()]
+                if len(paths) > 1:
+                    _check_reference_paths(paths, exporting=exporting)
+
+
+def _check_reference_paths(paths: list[Path], *, exporting: bool) -> None:
+    if exporting:
+        # Even absent files can collide. Probe inside a private directory on the same volume.
+        directory = paths[0].parent
+        directory.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=directory) as probe:
+            for path in paths:
+                try:
+                    (Path(probe) / path.name).touch(exist_ok=False)
+                except FileExistsError:
+                    raise ValueError(f"readers use the same reference file: {path}") from None
+        return
+
+    # Comparison can run on a read-only volume. Distinct hard links and
+    # symlinks are valid even when they share the same pixels.
+    for a, b in combinations(paths, 2):
+        if a.is_file() and b.is_file() and samestat(a.lstat(), b.lstat()):
+            entries = {p.name for p in a.parent.iterdir()}
+            if not {a.name, b.name} <= entries:
+                raise ValueError(f"readers use the same reference file: {a} and {b}")
+
+
+_PIXEL_BLOCK = 128 * 1024
+
+
 def quantise(m: np.ndarray, storage: str) -> np.ndarray:
     """The reference's 8-bit storage of a float map in [0, 1]."""
-    m = np.clip(np.asarray(m, dtype=np.float32), 0, 1)
-    if storage == "u8_round":
-        return np.rint(m * np.float32(255)).astype(np.uint8)
-    return (m * np.float32(255)).astype(np.uint8)
+    _check_storage(storage)
+    m = np.asarray(m)
+    if m.dtype.kind not in "buif":
+        raise ValueError(f"expected real numeric probabilities, got {m.dtype}")
+    levels = np.empty(m.shape, dtype=np.uint8)
+    scratch = np.empty(min(m.size, _PIXEL_BLOCK), dtype=np.float32)
+    # Match float32 recipe arithmetic without a full-size cast of the input.
+    blocks = np.nditer([m, levels], flags=["external_loop", "buffered", "zerosize_ok"],
+                       op_dtypes=[np.float32, np.uint8], casting="same_kind",
+                       op_flags=[["readonly"], ["writeonly"]], buffersize=_PIXEL_BLOCK)
+    for raw, out in blocks:
+        # Check before clipping so a broken prediction cannot match black or white.
+        if not np.isfinite(raw).all():
+            raise ValueError("cannot quantise a raw map with non-finite probabilities")
+        scaled = scratch[:raw.size]
+        np.clip(raw, 0, 1, out=scaled)
+        scaled *= np.float32(255)
+        if storage == "u8_round":
+            np.rint(scaled, out=scaled)
+        out[:] = scaled
+    return levels
+
+
+def _read_reference_tif(path: Path) -> np.ndarray:
+    import tifffile
+
+    try:
+        with tifffile.TiffFile(path) as tif:
+            # asarray defaults to the first series and returns palette indices unchanged.
+            if len(tif.pages) != 1 or len(tif.series) != 1 or len(tif.series[0].shape) != 2:
+                raise ValueError("expected a single 2D TIFF map")
+            page = tif.pages[0]
+            if page.photometric == tifffile.PHOTOMETRIC.PALETTE:
+                raise ValueError("TIFF palette indices cannot be used as grey levels")
+            # Some codecs pad a short strip with zeros instead of failing.
+            size = tif.filehandle.size
+            if any(offset + count > size for offset, count in zip(page.dataoffsets, page.databytecounts)):
+                raise ValueError("truncated TIFF data")
+            return tif.asarray()
+    except (OSError, ValueError, RuntimeError, tifffile.TiffFileError) as exc:
+        raise OSError(f"cannot read {path}: {exc}") from exc
 
 
 def read_reference(path: Path) -> np.ndarray:
     if path.suffix.lower() == ".png":
         import cv2
 
-        a = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        try:
+            a = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        except cv2.error as exc:
+            raise OSError(f"cannot read {path}: {exc}") from exc
         if a is None:
             raise OSError(f"cannot read {path}")
-        return a[..., 0] if a.ndim == 3 else a
-    return iox.read_tif(path)
+        if a.ndim == 3:
+            # A grey PNG may have replicated BGR channels. Ignore alpha as before.
+            if not np.array_equal(a[..., 0], a[..., 1]) or not np.array_equal(a[..., 0], a[..., 2]):
+                raise ValueError(f"{path}: expected an 8-bit grey map, got different colour channels")
+            a = a[..., 0]
+    else:
+        a = _read_reference_tif(path)
+    return _grey_levels(a, path)
+
+
+def _grey_levels(a: np.ndarray, source: str | Path) -> np.ndarray:
+    if a.dtype != np.uint8:
+        # Accept other containers only when conversion neither truncates nor wraps levels.
+        if a.dtype.kind in "buif":
+            with np.errstate(invalid="ignore"):
+                levels = a.astype(np.uint8)
+            if np.array_equal(a, levels):
+                return levels
+        raise ValueError(f"{source}: expected 8-bit grey levels, got incompatible {a.dtype} values")
+    return a
 
 
 @dataclass
@@ -77,38 +252,129 @@ class MapComparison:
 
 
 def pearson(a: np.ndarray, b: np.ndarray) -> float:
-    a = a.astype(np.float64).ravel()
-    b = b.astype(np.float64).ravel()
-    a -= a.mean()
-    b -= b.mean()
-    den = math.sqrt(float((a * a).sum()) * float((b * b).sum()))
-    return float((a * b).sum() / den) if den > 0 else (1.0 if np.array_equal(a, b) else 0.0)
+    if a.size == 0:
+        return float("nan")
+    x = a.astype(np.float64).ravel()
+    y = b.astype(np.float64).ravel()
+    x -= x.mean()
+    y -= y.mean()
+    den = math.sqrt(float((x * x).sum()) * float((y * y).sum()))
+    # Centering erases the levels of constant maps. Compare the original pixels.
+    return float((x * y).sum() / den) if den > 0 else (1.0 if np.array_equal(a, b) else 0.0)
+
+
+_PIXEL_KEYS = ("n", "sa", "sb", "saa", "sbb", "sab", "max", "sum_abs", "equal", "within1")
+
+
+def _accumulate_pixels(s: dict, x: np.ndarray, y: np.ndarray) -> None:
+    """Add a pair of 8- or 16-bit integer blocks to the comparison statistics."""
+    if not x.size:
+        return
+    # Mixed int16/uint16 samples can differ by 98303. Cross-products can
+    # be negative, while the unsigned square can exceed int32.
+    if x.dtype.kind == "i" or y.dtype.kind == "i":
+        difference, product = np.int32, np.int64
+    elif x.dtype.itemsize == 2 or y.dtype.itemsize == 2:
+        difference, product = np.int32, np.uint32
+    else:
+        difference, product = np.int16, np.uint16
+    diff = np.subtract(x, y, dtype=difference)
+    np.abs(diff, out=diff)
+    s["n"] += int(x.size)
+    s["sa"] += int(x.sum())
+    s["sb"] += int(y.sum())
+    s["saa"] += int(np.multiply(x, x, dtype=product).sum(dtype=np.int64))
+    s["sbb"] += int(np.multiply(y, y, dtype=product).sum(dtype=np.int64))
+    s["sab"] += int(np.multiply(x, y, dtype=product).sum(dtype=np.int64))
+    s["max"] = max(s["max"], int(diff.max()))
+    s["sum_abs"] += int(diff.sum())
+    s["equal"] += int((diff == 0).sum())
+    s["within1"] += int((diff <= 1).sum())
+
+
+def _pixel_pearson(s: dict) -> float:
+    return pearson_from_sums(s["n"], s["sa"], s["sb"], s["saa"], s["sbb"], s["sab"], s["equal"])
+
+
+def _pixel_sums(ours: np.ndarray, ref: np.ndarray, mask: Optional[np.ndarray] = None,
+                *, require_u8: bool = True) -> dict:
+    # Iterate the views together, including zeros. Even a strided map or dense
+    # integer mask only needs temporary arrays for one block at a time.
+    s = dict.fromkeys(_PIXEL_KEYS, 0)
+    arrays = [ours, ref] if mask is None else [ours, ref, mask]
+    for block in np.nditer(arrays, flags=["external_loop", "buffered", "zerosize_ok"], buffersize=_PIXEL_BLOCK):
+        x, y = block[:2]
+        if mask is not None:
+            selected = block[2].astype(bool, copy=False)
+            x, y = x[selected], y[selected]
+        if require_u8:
+            x, y = _grey_levels(x, "ours"), _grey_levels(y, "reference")
+        _accumulate_pixels(s, x, y)
+    return s
+
+
+def _validate_map_thresholds(r_min: float, max_diff: float) -> None:
+    if not math.isfinite(r_min):
+        raise ValueError("r_min must be finite")
+    if not math.isfinite(max_diff):
+        raise ValueError("max_diff must be finite")
 
 
 def compare_map(ours: np.ndarray, ref: np.ndarray, r_min: float, max_diff: float,
                 mask: Optional[np.ndarray] = None) -> dict:
+    """Compare quantised maps. Selected samples must represent 8-bit grey levels exactly."""
+    _validate_map_thresholds(r_min, max_diff)
     if ours.shape != ref.shape:
         return dict(pearson_r=float("nan"), max_abs_diff=float("nan"), mean_abs_diff=float("nan"), frac_equal=0.0,
                     frac_off_by_more_than_one=1.0, passed=False, note=f"shape {ours.shape} != {ref.shape}")
-    o = ours.astype(np.int32)
-    r = ref.astype(np.int32)
     if mask is not None:
-        o, r = o[mask], r[mask]
-    diff = np.abs(o - r)
-    res = dict(pearson_r=pearson(o, r), max_abs_diff=float(diff.max()) / 255.0 if diff.size else 0.0,
-               mean_abs_diff=float(diff.mean()) / 255.0 if diff.size else 0.0,
-               frac_equal=float((diff == 0).mean()) if diff.size else 1.0,
-               frac_off_by_more_than_one=float((diff > 1).mean()) if diff.size else 0.0)
+        if mask.shape != ours.shape:
+            raise ValueError(f"mask shape {mask.shape} != map shape {ours.shape}")
+        if mask.dtype.kind not in "bui":
+            raise ValueError("expected a boolean or integer pixel mask")
+    s = _pixel_sums(ours, ref, mask)
+    n = s["n"]
+    if not n:
+        return dict(pearson_r=float("nan"), max_abs_diff=float("nan"), mean_abs_diff=float("nan"), frac_equal=0.0,
+                    frac_off_by_more_than_one=1.0, passed=False, note="no pixels to compare")
+    res = dict(pearson_r=_pixel_pearson(s),
+               max_abs_diff=s["max"] / 255.0, mean_abs_diff=s["sum_abs"] / n / 255.0,
+               frac_equal=s["equal"] / n, frac_off_by_more_than_one=(n - s["within1"]) / n)
     res["passed"] = bool(res["pearson_r"] >= r_min and res["max_abs_diff"] <= max_diff + 1e-12)
     return res
+
+
+def check_report_inputs(path: Path, *inputs: Path) -> None:
+    """Neither report rename may replace an input or make a missing map appear."""
+    outputs = (path, path.with_suffix(".md"))
+    for source in inputs:
+        check_publication(outputs, source, "a comparison input", operation="comparison report", include_missing=True)
+
+
+def _reference_stamp(path: Path) -> Optional[tuple[int, int, int, int, int]]:
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def compare(out_dir: str | Path, reference_dir: str | Path, name: str, readers: Sequence[str],
             depths: Sequence[int], orientations: Sequence[str] = ("reverse", "forward"), reading: str = "reverse",
             r_min: float = 0.9999, max_diff: float = 1 / 255, n_layers: int = 66,
-            storages: Optional[dict] = None) -> dict:
+            storages: Optional[dict] = None, *, report_path: Optional[Path] = None) -> dict:
     """Compare every (reader, orientation, depth) raw map with the reference file; returns the report dict."""
+    _validate_map_thresholds(r_min, max_diff)
+    n_layers = _layer_count(n_layers)
+    depths = _validate_reference_selection(readers, depths, orientations, reading, storages)
+    _check_reference_aliases(Path(out_dir), Path(reference_dir), name, readers, depths, orientations, reading,
+                             n_layers, exporting=False)
     out, ref_dir = Path(out_dir), Path(reference_dir)
+    # A reference export replaces maps one at a time. Check the whole selection
+    # across the read loop, including files that were missing at the start.
+    references = {(reader, orientation, d): ref_dir / reference_name(name, reader, orientation, d, n_layers)
+                  for reader in readers for orientation in orientations for d in depths}
+    before = {path: _reference_stamp(path) for path in references.values()}
     storages = storages or {}
     rows: list[MapComparison] = []
     for reader in readers:
@@ -117,68 +383,208 @@ def compare(out_dir: str | Path, reference_dir: str | Path, name: str, readers: 
             side = "reading" if orientation == reading else "blind"
             for d in depths:
                 raw = out / "ink" / reader / "raw" / side / f"{depth_tag(d)}.tif"
-                refp = ref_dir / reference_name(name, reader, orientation, d, n_layers)
+                refp = references[reader, orientation, d]
+                if report_path is not None:
+                    check_report_inputs(report_path, raw, refp)
                 if not raw.is_file() or not refp.is_file():
                     rows.append(MapComparison(reader, side, orientation, d, refp.name, (), float("nan"), float("nan"),
                                               float("nan"), 0.0, 1.0, False,
                                               "missing: " + ("ours" if not raw.is_file() else "reference")))
                     continue
                 ours = quantise(iox.read_tif(raw), storage)
-                ref = read_reference(refp)
+                try:
+                    ref = read_reference(refp)
+                except OSError as exc:
+                    rows.append(MapComparison(reader, side, orientation, d, refp.name, tuple(ours.shape),
+                                              float("nan"), float("nan"), float("nan"), 0.0, 1.0, False, str(exc)))
+                    del ours
+                    continue
                 res = compare_map(ours, ref, r_min, max_diff)
                 rows.append(MapComparison(reader, side, orientation, d, refp.name, tuple(ours.shape), **res))
+                del ours, ref  # Release both maps before decoding the next float TIFF.
+    for path, stamp in before.items():
+        if _reference_stamp(path) != stamp:
+            raise RuntimeError(f"{path}: reference changed during comparison. Retry after writes finish")
     compared = [r for r in rows if not r.note.startswith("missing")]
+    measured = [r for r in compared if math.isfinite(r.max_abs_diff)]
     summary = dict(maps=len(rows), compared=len(compared), passed=sum(r.passed for r in rows),
                    missing=len(rows) - len(compared),
-                   worst_r=min((r.pearson_r for r in compared), default=float("nan")),
-                   worst_max_abs_diff=max((r.max_abs_diff for r in compared), default=float("nan")),
-                   mean_frac_equal=float(np.mean([r.frac_equal for r in compared])) if compared else float("nan"),
+                   worst_r=min((r.pearson_r for r in measured), default=float("nan")),
+                   worst_max_abs_diff=max((r.max_abs_diff for r in measured), default=float("nan")),
+                   mean_frac_equal=float(np.mean([r.frac_equal for r in measured])) if measured else float("nan"),
                    criteria=dict(r_min=r_min, max_abs_diff=max_diff))
     summary["all_passed"] = bool(compared) and summary["passed"] == len(rows)
     return dict(summary=summary, maps=[asdict(r) for r in rows])
 
 
-def compare_images(ours_dir: str | Path, reference_dir: str | Path, pattern: str = "*.png") -> dict:
-    """Pixel equality of same-named 8-bit images (e.g. the recipe's grey ensemble images)."""
+def compare_images(ours_dir: str | Path, reference_dir: str | Path, pattern: str = "*.png",
+                   *, report_path: Optional[Path] = None) -> dict:
+    """Compare 8- or 16-bit integer images at matching relative paths under the two directories."""
+    ours, reference = Path(ours_dir), Path(reference_dir)
+    if ".." in Path(pattern).parts:
+        raise ValueError("image pattern must not contain '..'")
+    if not reference.is_dir():
+        return dict(images=[], note=f"Reference grey image directory unavailable: {reference}")
+
+    def pairs() -> list[tuple[Path, Path]]:
+        selected = [(ours / ref.relative_to(reference), ref) for ref in sorted(reference.glob(pattern))]
+        if report_path is not None:
+            for mine, ref in selected:
+                check_report_inputs(report_path, mine, ref)
+        return selected
+
+    selected = pairs()
+    if not selected:
+        return dict(images=[], note=f"No reference grey images matching {pattern!r} in {reference}")
+
+    # A redraw replaces one preview at a time. Check the whole set on both
+    # sides so individually correct rows cannot describe different redraws.
+    try:
+        before = {p: _reference_stamp(p) for pair in selected for p in pair}
+    except OSError as exc:
+        return dict(images=[], note=f"Could not check grey images: {exc}")
+    images = [dict(image=ref.relative_to(reference).as_posix(), **_compare_image(mine, ref))
+              for mine, ref in selected]
+    current = pairs()
+    try:
+        if current != selected or any(_reference_stamp(p) != stamp for p, stamp in before.items()):
+            return dict(images=[], note="Grey images changed during comparison. Retry after writes finish")
+    except OSError as exc:
+        return dict(images=[], note=f"Could not check grey images: {exc}")
+    return dict(images=images)
+
+
+def _compare_image(mine: Path, ref: Path) -> dict:
+    """Keep decoded arrays and any wide differences local to this pair."""
     import cv2
 
-    rows = []
-    for ref in sorted(Path(reference_dir).glob(pattern)):
-        mine = Path(ours_dir) / ref.name
-        if not mine.is_file():
-            rows.append(dict(image=ref.name, note="missing in ours"))
-            continue
+    if not mine.is_file():
+        return dict(note="missing in ours")
+    if not ref.is_file():
+        return dict(note="missing in reference")
+    # OpenCV can raise instead of returning None, for example at its pixel limit.
+    try:
         a = cv2.imread(str(mine), cv2.IMREAD_UNCHANGED)
+    except cv2.error as exc:
+        return dict(note=f"cannot decode ours: {exc}")
+    try:
         b = cv2.imread(str(ref), cv2.IMREAD_UNCHANGED)
-        if a is None or b is None or a.shape != b.shape:
-            rows.append(dict(image=ref.name, note="unreadable or shape differs"))
-            continue
-        diff = np.abs(a.astype(np.int32) - b.astype(np.int32))
-        rows.append(dict(image=ref.name, frac_equal=float((diff == 0).mean()), max_abs_diff=int(diff.max()),
-                         pearson_r=pearson(a, b)))
-    return dict(images=rows)
+    except cv2.error as exc:
+        return dict(note=f"cannot decode reference: {exc}")
+    if a is None or b is None or a.shape != b.shape:
+        return dict(note="unreadable or shape differs")
+    # Casting floats to int32 can hide sub-unit differences. Wider integers
+    # can overflow the signed subtraction even when both samples fit.
+    for side, image in (("ours", a), ("reference", b)):
+        if image.dtype.kind not in "iu" or image.dtype.itemsize > 2:
+            return dict(note=f"expected 8- or 16-bit integer samples in {side}, got {image.dtype}")
+    # Count each channel as a sample, including alpha.
+    s = _pixel_sums(a, b, require_u8=False)
+    return dict(frac_equal=s["equal"] / s["n"], max_abs_diff=s["max"],
+                pearson_r=_pixel_pearson(s))
+
+
+class _StatsObject(dict):
+    """Keep duplicate keys until we know which fields the comparison uses."""
+
+    def __init__(self, pairs=()):
+        super().__init__()
+        self.duplicates = set()
+        for key, value in pairs:
+            if key in self:
+                self.duplicates.add(key)
+            self[key] = value
+
+    def require_unique(self, name, fields=None):
+        for key in self.duplicates:
+            if fields is None or key in fields:
+                raise ValueError(f"duplicate key {key!r} in {name}")
+
+
+def load_stats(path: Path) -> dict:
+    """Validate only the fields used by compare_stats. Incomplete models can omit statistics."""
+    if not path.is_file():
+        raise ValueError("expected a regular file")
+    stats = json.loads(path.read_text(), object_pairs_hook=_StatsObject)
+    if not isinstance(stats, _StatsObject) or not isinstance(stats.get("models", {}), dict):
+        raise ValueError("expected a statistics object with optional model entries")
+
+    stats.require_unique("statistics", ("models", "ensemble", "ct"))
+    models = stats.get("models", _StatsObject())
+    models.require_unique("models")
+
+    def check(section, name, fields):
+        if not isinstance(section, _StatsObject):
+            raise ValueError(f"{name} must be an object")
+        section.require_unique(name, fields)
+        for key in fields:
+            value = section.get(key)
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                raise ValueError(f"{name}.{key} must be a finite number or null")
+
+    for model, section in models.items():
+        check(section, f"models.{model}", ("p1", "p99_5", "mean", "sd"))
+    for name in ("ensemble", "ct"):
+        if name in stats:
+            check(stats[name], name, ("p1", "p99_5"))
+    return stats
+
+
+def compare_stats_files(ours: Path, reference: Path) -> dict:
+    """Compare a pair of statistics files only if both stay unchanged across the two reads."""
+    sources = ours, reference
+    before = {path: _reference_stamp(path) for path in sources}
+    stats = []
+    for path in sources:
+        try:
+            stats.append(load_stats(path))
+        except (OSError, ValueError, OverflowError, RecursionError) as exc:
+            raise ValueError(f"Could not read statistics file {path}: {exc}") from exc
+    for path, stamp in before.items():
+        if _reference_stamp(path) != stamp:
+            raise ValueError(f"{path}: statistics changed during comparison. Retry after writes finish")
+    return compare_stats(*stats)
 
 
 def compare_stats(ours: dict, ref: dict) -> dict:
-    """Relative differences of the recipe's statistics (per-model stretch, mean, SD; ensemble stretch)."""
+    """Compare recipe statistics, nesting a model under 'model' if its name matches an aggregate."""
+    from .ensemble import RECIPE_NAMES
+
+    local = ours.get("models", {})
+    reference = ref.get("models", {})
+    aliases = {recipe: reader for reader, recipe in RECIPE_NAMES.items()}
+    aliases.update(RECIPE_NAMES)
     out: dict = {}
-    for m, s in ref.get("models", {}).items():
-        o = ours.get("models", {}).get(m) or ours.get("models", {}).get(_ours_name(m), {})
+    for m, s in reference.items():
+        # Reserve exact matches before using an alias, regardless of reference order.
+        alias = aliases.get(m)
+        key = alias if m not in local and alias is not None and alias not in reference else m
+        o = local.get(key, {})
         out[m] = {k: _rel(o.get(k), s.get(k)) for k in ("p1", "p99_5", "mean", "sd")}
-    out["ensemble"] = {k: _rel(ours.get("ensemble", {}).get(k), ref.get("ensemble", {}).get(k))
-                       for k in ("p1", "p99_5")}
-    out["ct"] = {k: _rel(ours.get("ct", {}).get(k), ref.get("ct", {}).get(k)) for k in ("p1", "p99_5")}
+    for section in ("ensemble", "ct"):
+        model = out.pop(section, None)
+        out[section] = {k: _rel(ours.get(section, {}).get(k), ref.get(section, {}).get(k))
+                        for k in ("p1", "p99_5")}
+        if model is not None:
+            out[section]["model"] = model
     return out
-
-
-def _ours_name(recipe_name: str) -> str:
-    return {"ink9-42": "ink9_s42", "ink9-43": "ink9_s43"}.get(recipe_name, recipe_name)
 
 
 def _rel(a, b):
     if a is None or b is None:
         return None
-    return dict(ours=a, reference=b, abs_diff=abs(a - b), rel_diff=abs(a - b) / max(abs(b), 1e-12))
+    absolute = abs(a - b)
+    scale = max(abs(b), 1e-12)
+    # An exact integer difference may be larger than the largest float.
+    if absolute == math.inf:
+        # Scale before subtracting to recover a finite ratio for opposite signs.
+        return dict(ours=a, reference=b, abs_diff=None, rel_diff=abs(a / scale - b / scale),
+                    note="Absolute difference exceeds the finite float range")
+    relative = absolute / scale
+    if relative == math.inf:
+        return dict(ours=a, reference=b, abs_diff=absolute, rel_diff=None,
+                    note="Relative difference exceeds the finite float range")
+    return dict(ours=a, reference=b, abs_diff=absolute, rel_diff=relative)
 
 
 def export_reference(out_dir: str | Path, dest: str | Path, name: str, readers: Sequence[str],
@@ -187,6 +593,10 @@ def export_reference(out_dir: str | Path, dest: str | Path, name: str, readers: 
     """Write inksweep raw maps as the recipe's files (names and 8-bit encodings). Returns the number written."""
     import cv2
 
+    n_layers = _layer_count(n_layers)
+    depths = _validate_reference_selection(readers, depths, orientations, reading, storages)
+    _check_reference_aliases(Path(out_dir), Path(dest), name, readers, depths, orientations, reading,
+                             n_layers, exporting=True)
     out, dest = Path(out_dir), Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     storages = storages or {}
@@ -210,23 +620,149 @@ def export_reference(out_dir: str | Path, dest: str | Path, name: str, readers: 
     return n
 
 
-def markdown_table(report: dict, limit: int = 40) -> str:
+def format_diff_limit(limit: float) -> str:
+    """Show the actual threshold, even when it falls between two grey levels."""
+    levels = float(limit) * 255
+    if not math.isfinite(levels):
+        return str(limit)
+    return f"{levels:.15g}/255"
+
+
+def _stats_notes(stats):
+    for group, fields in stats.items():
+        for field, delta in fields.items():
+            if field == "model":
+                # A model named ct or ensemble shares the aggregate's section.
+                yield from _stats_notes({f"{group}.model": delta})
+            elif delta and "note" in delta:
+                yield f"{group}.{field}: {delta['note']}"
+
+
+def markdown_table(report: dict, limit: int = 40, *, include_file_notes: bool = True) -> str:
+    # Saved reports use JSON null for an unavailable measurement.
+    def metric(value):
+        return math.nan if value is None else value
+
+    def order(row):
+        r = metric(row["pearson_r"])
+        return row["passed"], -1 if math.isnan(r) else r
+
     s = report["summary"]
+    criteria = s["criteria"]
+    limit_text = format_diff_limit(metric(criteria["max_abs_diff"]))
     lines = [f"maps {s['maps']}, compared {s['compared']}, passed {s['passed']}, missing {s['missing']}; "
-             f"worst r {s['worst_r']:.6f}, worst max |diff| {s['worst_max_abs_diff'] * 255:.0f}/255; "
-             f"criteria r >= {s['criteria']['r_min']}, max |diff| <= {s['criteria']['max_abs_diff'] * 255:.0f}/255",
-             "", "| reader | side | d | r | max abs diff | equal px | pass |", "|---|---|---|---|---|---|---|"]
-    rows = sorted(report["maps"], key=lambda r: (r["passed"], r["pearson_r"] if r["pearson_r"] == r["pearson_r"]
-                                                  else -1))
+             f"worst r {metric(s['worst_r']):.6f}, worst max |diff| {metric(s['worst_max_abs_diff']) * 255:.0f}/255; "
+             f"criteria r >= {metric(criteria['r_min'])}, max |diff| <= {limit_text}",
+             "", "| reader | side | d | r | max abs diff | equal px | pass | note |",
+             "|---|---|---|---|---|---|---|---|"]
+    rows = sorted(report["maps"], key=order)
     for r in rows[:limit]:
-        lines.append(f"| {r['reader']} | {r['side']} | {r['depth']:+d} | {r['pearson_r']:.6f} | "
-                     f"{r['max_abs_diff'] * 255:.0f}/255 | {r['frac_equal']:.4f} | {'yes' if r['passed'] else 'NO'} |")
+        note = " ".join(r.get("note", "").splitlines()).replace("|", "&#124;")
+        lines.append(f"| {r['reader']} | {r['side']} | {r['depth']:+d} | {metric(r['pearson_r']):.6f} | "
+                     f"{metric(r['max_abs_diff']) * 255:.0f}/255 | {r['frac_equal']:.4f} | "
+                     f"{'yes' if r['passed'] else 'NO'} | {note} |")
+
+    def single_line(text):
+        # Paths and model names can contain newlines or escaped non-UTF-8 bytes.
+        return " ".join(text.splitlines()).encode("utf-8", "backslashreplace").decode("utf-8")
+
+    def diagnostics(title, details):
+        cap = max(0, limit)
+        count = 0
+        for detail in details:
+            if count == 0:
+                lines.extend(("", title, ""))
+            if count < cap:
+                lines.append("- " + single_line(detail))
+            count += 1
+        if count > cap:
+            lines.append(f"- {count - cap} more in the JSON report")
+
+    grey = report.get("grey_images", {})
+    if include_file_notes:
+        for note in (report.get("stats_note"), grey.get("note")):
+            if note:
+                lines.extend(("", single_line(note)))
+    diagnostics("Statistics diagnostics", _stats_notes(report.get("stats", {})))
+    diagnostics("Grey image diagnostics", (
+        f"{row['image']}: {row['note']}" for row in grey.get("images", ()) if row.get("note")
+    ))
     return "\n".join(lines)
 
 
+def _json_metrics(value):
+    """Keep NaN in the numerical results, but never emit it as a JSON token."""
+    if isinstance(value, dict):
+        return {k: _json_metrics(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_metrics(v) for v in value]
+    if isinstance(value, (float, np.floating)) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _save_report(report: dict, path: Path, table: str) -> None:
+    from tempfile import mkdtemp
+
+    if path.suffix.lower() == ".md":
+        raise ValueError("Choose a JSON report path such as report.json; .md is reserved for its table")
+    md = path.with_suffix(".md")
+    for dest in (path, md):
+        if not dest.is_symlink() and dest.is_dir():
+            raise IsADirectoryError(dest)
+
+    # Prepare both files before replacing either directory entry. Writing the
+    # table in place can truncate another file, including the JSON via a link.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    folder = Path(mkdtemp(dir=path.parent))
+    retain = False
+    try:
+        data = iox.write_json(folder / "report.json", _json_metrics(report))
+        text = folder / "report.md"
+        text.write_text(table + "\n", encoding="utf-8")
+
+        # Only JSON needs a backup. Once the table rename succeeds the pair is complete.
+        previous = folder / "previous"
+        if path.is_symlink():
+            previous.symlink_to(path.readlink())
+        elif path.is_file():
+            try:
+                previous.hardlink_to(path)
+            except OSError:
+                shutil.copy2(path, previous)
+        elif path.exists():
+            raise OSError(f"Cannot replace non-file report: {path}")
+        else:
+            previous = None
+
+        staged = data.stat()
+        try:
+            data.replace(path)
+            text.replace(md)
+        except (OSError, KeyboardInterrupt) as error:
+            # An interrupt may arrive on either side of a successful rename.
+            if not data.exists() and text.exists():
+                try:
+                    if not samestat(path.lstat(), staged):
+                        raise OSError("JSON destination changed after publication")
+                    if previous is None:
+                        path.unlink()
+                    else:
+                        previous.replace(path)
+                except (OSError, KeyboardInterrupt) as failure:
+                    retain = previous is not None
+                    if retain:
+                        error.add_note(f"Could not restore {path} from {previous}: {failure}")
+                    else:
+                        error.add_note(f"Could not remove {path}: {failure}")
+            raise
+    finally:
+        if not retain:
+            shutil.rmtree(folder)
+
+
 def save_report(report: dict, path: str | Path) -> None:
-    iox.write_json(path, report)
-    Path(path).with_suffix(".md").write_text(markdown_table(report) + "\n")
+    _save_report(report, Path(path), markdown_table(report))
 
 
 def load_json(path: str | Path) -> dict:
@@ -263,29 +799,133 @@ def _block_rows(arrays: Sequence[object], want: int = 256) -> int:
     return step * max(1, -(-want // step))
 
 
-def shift_search(a: np.ndarray, b: np.ndarray, max_shift: int) -> dict:
-    """Pearson r of ``a[y, x]`` against ``b[y + dy, x + dx]`` for every ``|dy|, |dx| <= max_shift``, over the interior
-    pixels where both are non-zero. ``best`` is the offset at which B's pixels match A's."""
-    s = int(max_shift)
-    h, w = a.shape
+def _shift_score(a: np.ndarray, b: np.ndarray) -> tuple[float, int]:
+    if a.dtype not in (np.uint8, np.uint16) or b.dtype not in (np.uint8, np.uint16):
+        mask = (a > 0) & (b > 0)
+        return pearson(a[mask], b[mask]), int(mask.sum())
+
+    # Bound each offset's work even for very wide layers. A 16-bit square fits in uint32.
+    product = np.uint32 if a.dtype == np.uint16 or b.dtype == np.uint16 else np.uint16
+    n = sa = sb = saa = sbb = sab = equal = 0
+    for x, y in np.nditer([a, b], flags=["external_loop", "buffered", "zerosize_ok"],
+                          op_flags=["readonly", "no_broadcast"], buffersize=_PIXEL_BLOCK):
+        mask = (x > 0) & (y > 0)
+        if not mask.all():
+            x, y = x[mask], y[mask]
+        n += x.size
+        sa += int(x.sum())
+        sb += int(y.sum())
+        saa += int(np.multiply(x, x, dtype=product).sum(dtype=np.int64))
+        sbb += int(np.multiply(y, y, dtype=product).sum(dtype=np.int64))
+        sab += int(np.multiply(x, y, dtype=product).sum(dtype=np.int64))
+        equal += int(np.count_nonzero(x == y))
+    return pearson_from_sums(n, sa, sb, saa, sbb, sab, equal), n
+
+
+def _render_integer(value: int, name: str) -> int:
+    # Avoid truncating fractions or overflowing when doubling a narrow NumPy radius.
+    try:
+        if not isinstance(value, (bool, np.bool_)):
+            return index(value)
+    except TypeError:
+        pass
+    raise ValueError(f"{name} must be an integer")
+
+
+def _check_shift_radius(s: int, h: int, w: int) -> None:
     if s <= 0 or h <= 2 * s or w <= 2 * s:
         raise ValueError(f"max_shift {s} does not fit a {h} x {w} layer")
+
+
+def shift_search(a: np.ndarray, b: np.ndarray, max_shift: int) -> dict:
+    """Pearson r of ``a[y, x]`` against ``b[y + dy, x + dx]`` for every ``|dy|, |dx| <= max_shift``, over the interior
+    pixels where both are non-zero. Break correlation ties by more shared pixels, then smaller displacement."""
+    s = _render_integer(max_shift, "max_shift")
+    h, w = a.shape
+    _check_shift_radius(s, h, w)
     core_a = a[s:h - s, s:w - s]
     grid = []
     for dy in range(-s, s + 1):
         for dx in range(-s, s + 1):
             core_b = b[s + dy:h - s + dy, s + dx:w - s + dx]
-            m = (core_a > 0) & (core_b > 0)
-            r = pearson(core_a[m], core_b[m]) if m.any() else float("nan")
-            grid.append(dict(dy=dy, dx=dx, pearson_r=r, n_px=int(m.sum())))
+            r, n = _shift_score(core_a, core_b)
+            grid.append(dict(dy=dy, dx=dx, pearson_r=r, n_px=n))
     finite = [g for g in grid if g["pearson_r"] == g["pearson_r"]]
-    best = max(finite, key=lambda g: g["pearson_r"]) if finite else None
+    best = max(finite, key=lambda g: (g["pearson_r"], g["n_px"], -(g["dy"] ** 2 + g["dx"] ** 2)), default=None)
     zero = next(g for g in grid if g["dy"] == 0 and g["dx"] == 0)
     return dict(max_shift=s, best=best, at_zero=zero, grid=grid)
 
 
+def _check_render_report(report: Path, surface: iox.SurfaceVolume) -> None:
+    root = surface.path
+    check_report_inputs(report, root)
+    if surface.kind == "tiff":
+        return
+
+    if surface.kind == "tiffdir":
+        files = surface.layers.files
+        # These markers take precedence over TIFFs when opening the surface.
+        check_report_inputs(report, root / "layers.zarr", root / ".zgroup", root / ".zarray",
+                            root / "zarr.json", *files)
+        # A new numbered TIFF also changes the stack. At the top level it can
+        # even hide an entire nested layers/ directory on the next open.
+        if iox.LAYER_FILE.match(report.name) and report.parent.is_dir():
+            if report.parent.samefile(root) or report.parent.samefile(files[0].parent):
+                raise ValueError(f"comparison report would add a TIFF layer: {report}")
+        if files[0].parent != root:
+            check_report_inputs(report, root / "surface.json")
+        return
+
+    # A Zarr store may contain missing (fill) chunks. Do not publish into it
+    # or walk every chunk to decide which names are in use.
+    store = root
+    parents = (report.parent.resolve() / report.name).parents
+    if surface.kind == "contract":
+        store = root / "layers.zarr"
+        mesh = root / "mesh.tifxyz"
+        check_report_inputs(report, root / "surface.json", store, mesh)
+        if mesh.is_dir():
+            if any(parent.is_dir() and parent.samefile(mesh) for parent in parents):
+                raise ValueError(f"comparison report would write inside the input mesh: {report}")
+            # A coordinate or metadata file may link to a report destination outside the mesh.
+            for name in ("x.tif", "y.tif", "z.tif", "meta.json", "mask.tif"):
+                if (mesh / name).is_symlink():
+                    check_report_inputs(report, mesh / name)
+    if any(parent.is_dir() and parent.samefile(store) for parent in parents):
+        raise ValueError(f"comparison report would write inside a Zarr input: {report}")
+
+
+def _accumulate_render_block(a: np.ndarray, b: np.ndarray, pairs: list, valid: dict) -> None:
+    # SurfaceVolume.read returns contiguous blocks. Slice views across each layer
+    # so masks and products stay bounded even when one row exceeds _PIXEL_BLOCK.
+    flat_a = a.reshape(a.shape[0], -1)
+    flat_b = b.reshape(b.shape[0], -1)
+    for start in range(0, flat_a.shape[1], _PIXEL_BLOCK):
+        left = flat_a[:, start:start + _PIXEL_BLOCK]
+        right = flat_b[:, start:start + _PIXEL_BLOCK]
+        any_a, any_b = left.any(0), right.any(0)
+        for key, x, y in (("any", any_a, any_b), ("all", left.all(0), right.all(0))):
+            v = valid[key]
+            v["both"] += int((x & y).sum())
+            v["only_a"] += int((x & ~y).sum())
+            v["only_b"] += int((~x & y).sum())
+            v["neither"] += int((~x & ~y).sum())
+        both = any_a & any_b                                    # pixels on the mesh in both renders
+        dense = both.all()
+        for ia, ib, s in pairs:
+            ma, mb = left[ia] > 0, right[ib] > 0
+            s["agree"] += int((ma == mb).sum())
+            s["inter"] += int((ma & mb).sum())
+            s["union"] += int((ma | mb).sum())
+            if dense:
+                _accumulate_pixels(s, left[ia], right[ib])
+            else:
+                _accumulate_pixels(s, left[ia][both], right[ib][both])
+
+
 def compare_renders(path_a: str | Path, path_b: str | Path, names: Sequence[str] = ("a", "b"),
-                    block_rows: Optional[int] = None, max_shift: int = 0, shift_depth: int = 1) -> dict:
+                    block_rows: Optional[int] = None, max_shift: int = 0, shift_depth: int = 1,
+                    *, report_path: Optional[Path] = None) -> dict:
     """Layer-by-layer comparison of two uint8 surface volumes of one mesh (any input ``inksweep run`` accepts).
 
     Layers are matched by depth label ``d = i - L // 2`` (a 66-layer and a 28-layer render of one mesh line up) over the
@@ -296,8 +936,19 @@ def compare_renders(path_a: str | Path, path_b: str | Path, names: Sequence[str]
     the recipe's valid rule) are compared too. With ``max_shift`` the layer at ``shift_depth`` is also correlated at
     every row and column offset up to ``max_shift`` pixels, which exposes a pixel-centre convention difference.
     """
+    rows = _render_integer(block_rows, "block_rows") if block_rows is not None else 0
+    max_shift = _render_integer(max_shift, "max_shift")
+    if max_shift > 0:
+        shift_depth = _render_integer(shift_depth, "shift_depth")
+    if rows < 0:
+        raise ValueError("block_rows must be nonnegative (0 selects the default)")
+    if max_shift < 0:
+        raise ValueError("max_shift must be nonnegative (0 disables shift search)")
     name_a, name_b = (list(names) + ["a", "b"])[:2]
     sa, sb = iox.open_surface(path_a), iox.open_surface(path_b)
+    if report_path is not None:
+        _check_render_report(report_path, sa)
+        _check_render_report(report_path, sb)
     la, lb = sa.n_layers, sb.n_layers
     index_a = {i - la // 2: i for i in range(la)}
     index_b = {j - lb // 2: j for j in range(lb)}
@@ -305,51 +956,27 @@ def compare_renders(path_a: str | Path, path_b: str | Path, names: Sequence[str]
     if not depths:
         raise ValueError("the two renders share no depth label")
     h, w = min(sa.height, sb.height), min(sa.width, sb.width)
-    rows = int(block_rows) if block_rows else _block_rows([sa.layers, sb.layers])
-    keys = ("n", "sa", "sb", "saa", "sbb", "sab", "max", "sum_abs", "equal", "within1", "agree", "inter", "union")
+    keep = max_shift > 0
+    if keep:
+        if shift_depth not in depths:
+            raise ValueError(f"shift_depth {shift_depth} outside shared depth range {depths[0]}..{depths[-1]}")
+        _check_shift_radius(max_shift, h, w)
+    rows = rows or _block_rows([sa.layers, sb.layers])
+    keys = _PIXEL_KEYS + ("agree", "inter", "union")
     acc = {d: dict.fromkeys(keys, 0) for d in depths}
+    pairs = [(index_a[d], index_b[d], acc[d]) for d in depths]
     valid = {k: dict(both=0, only_a=0, only_b=0, neither=0) for k in ("any", "all")}
-    keep = max_shift > 0 and shift_depth in index_a and shift_depth in index_b
     keep_a = np.zeros((h, w), np.uint8) if keep else None
     keep_b = np.zeros((h, w), np.uint8) if keep else None
     for r0 in range(0, h, rows):
         r1 = min(h, r0 + rows)
         A = sa.read(rows=(r0, r1), cols=(0, w))                 # (La, rows, w) uint8
         B = sb.read(rows=(r0, r1), cols=(0, w))
-        pa, pb = A > 0, B > 0
-        any_a, any_b = pa.any(0), pb.any(0)
-        for key, x, y in (("any", any_a, any_b), ("all", pa.all(0), pb.all(0))):
-            v = valid[key]
-            v["both"] += int((x & y).sum())
-            v["only_a"] += int((x & ~y).sum())
-            v["only_b"] += int((~x & y).sum())
-            v["neither"] += int((~x & ~y).sum())
-        both = any_a & any_b                                    # pixels on the mesh in both renders
-        for d in depths:
-            ia, ib = index_a[d], index_b[d]
-            s = acc[d]
-            ma, mb = pa[ia], pb[ib]
-            s["agree"] += int((ma == mb).sum())
-            s["inter"] += int((ma & mb).sum())
-            s["union"] += int((ma | mb).sum())
-            x = A[ia][both].astype(np.int64)
-            y = B[ib][both].astype(np.int64)
-            if not x.size:
-                continue
-            diff = np.abs(x - y)
-            s["n"] += int(x.size)
-            s["sa"] += int(x.sum())
-            s["sb"] += int(y.sum())
-            s["saa"] += int((x * x).sum())
-            s["sbb"] += int((y * y).sum())
-            s["sab"] += int((x * y).sum())
-            s["max"] = max(s["max"], int(diff.max()))
-            s["sum_abs"] += int(diff.sum())
-            s["equal"] += int((diff == 0).sum())
-            s["within1"] += int((diff <= 1).sum())
+        _accumulate_render_block(A, B, pairs, valid)
         if keep:
             keep_a[r0:r1] = A[index_a[shift_depth]]
             keep_b[r0:r1] = B[index_b[shift_depth]]
+        del A, B  # Drop both blocks before decoding the next pair.
     total = h * w
     layers = []
     for d in depths:
@@ -357,7 +984,7 @@ def compare_renders(path_a: str | Path, path_b: str | Path, names: Sequence[str]
         n = s["n"]
         layers.append(dict(
             depth=d, layer_a=index_a[d], layer_b=index_b[d], n_px=n,
-            pearson_r=pearson_from_sums(n, s["sa"], s["sb"], s["saa"], s["sbb"], s["sab"], s["equal"]),
+            pearson_r=_pixel_pearson(s),
             max_abs_diff=s["max"] if n else None, mean_abs_diff=s["sum_abs"] / n if n else None,
             frac_equal=s["equal"] / n if n else None, frac_within_1=s["within1"] / n if n else None,
             valid_agreement=s["agree"] / total if total else None,
@@ -432,5 +1059,4 @@ def render_table(report: dict) -> str:
 
 
 def save_render_report(report: dict, path: str | Path) -> None:
-    iox.write_json(path, report)
-    Path(path).with_suffix(".md").write_text(render_table(report) + "\n")
+    _save_report(report, Path(path), render_table(report))

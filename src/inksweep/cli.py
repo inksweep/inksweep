@@ -115,6 +115,12 @@ def add_ensemble_args(p: argparse.ArgumentParser, with_surface: bool = True) -> 
     p.add_argument("--no-grey", action="store_true", help="skip the recipe-style grey images")
 
 
+def _add_reference_sides(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--orientations", default="reverse,forward",
+                        choices=("both", "reading", "reverse", "forward", "reverse,forward", "forward,reverse"))
+    parser.add_argument("--reading", default="reverse", choices=("reverse", "forward"))
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="inksweep", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -137,22 +143,21 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--name", required=True, help="the reference maps' name prefix")
     c.add_argument("--readers", default="dnative,hecate,ink9_s42,ink9_s43")
     c.add_argument("--depths", default="-15..15")
-    c.add_argument("--orientations", default="reverse,forward")
-    c.add_argument("--reading", default="reverse")
+    _add_reference_sides(c)
     c.add_argument("--r-min", type=float, default=0.9999)
     c.add_argument("--max-diff", type=float, default=1 / 255)
     c.add_argument("--layers", type=int, default=66)
     c.add_argument("--report", default=None, help="report path (.json; a .md table is written next to it)")
     c.add_argument("--ref-stats", help="the reference ensemble_maps.py stats.json")
     c.add_argument("--ref-grey", help="folder of the reference ensemble_maps.py images")
-    x = sub.add_parser("export-reference", help="write maps under the reference pipeline's names and encodings")
+    x = sub.add_parser("export-reference", help="write maps under the reference pipeline's names and encodings",
+                       description="Write available maps and exit with status 1 if any requested map is missing.")
     x.add_argument("out")
     x.add_argument("dest")
     x.add_argument("--name", required=True)
     x.add_argument("--readers", default="dnative,hecate,ink9_s42,ink9_s43")
     x.add_argument("--depths", default="-15..15")
-    x.add_argument("--orientations", default="reverse,forward")
-    x.add_argument("--reading", default="reverse")
+    _add_reference_sides(x)
     x.add_argument("--layers", type=int, default=66)
     b = sub.add_parser("bench", help="wall time and tiles/s per reader and mode")
     b.add_argument("surface")
@@ -290,30 +295,43 @@ def cmd_ensemble(a: argparse.Namespace) -> int:
 def cmd_compare(a: argparse.Namespace) -> int:
     from . import compare as cmp
 
+    path = Path(a.report) if a.report else Path(a.out) / "compare.json"
     report = cmp.compare(a.out, a.reference, a.name, _csv(a.readers), parse_depths(a.depths),
-                         orientations=_csv(a.orientations), reading=a.reading, r_min=a.r_min, max_diff=a.max_diff,
-                         n_layers=a.layers)
+                         orientations=_orientations(a.orientations, a.reading), reading=a.reading,
+                         r_min=a.r_min, max_diff=a.max_diff, n_layers=a.layers, report_path=path)
     if a.ref_stats:
-        ours = Path(a.out) / "ink" / "stats.json"
-        if ours.is_file():
-            report["stats"] = cmp.compare_stats(cmp.load_json(ours), cmp.load_json(a.ref_stats))
+        sources = Path(a.out) / "ink" / "stats.json", Path(a.ref_stats)
+        cmp.check_report_inputs(path, *sources)
+        try:
+            report["stats"] = cmp.compare_stats_files(*sources)
+        except (OSError, ValueError) as exc:
+            report["stats_note"] = str(exc)
+            print(report["stats_note"], file=sys.stderr)
     if a.ref_grey:
-        report["grey_images"] = cmp.compare_images(Path(a.out) / "ink" / "grey", a.ref_grey)
-    path = a.report or str(Path(a.out) / "compare.json")
+        report["grey_images"] = cmp.compare_images(Path(a.out) / "ink" / "grey", a.ref_grey, report_path=path)
+        if note := report["grey_images"].get("note"):
+            print(note, file=sys.stderr)
     cmp.save_report(report, path)
-    print(cmp.markdown_table(report, limit=20))
+    # File warnings have already gone to stderr.
+    print(cmp.markdown_table(report, limit=20, include_file_notes=False))
     s = report["summary"]
     print(f"ACCEPTANCE: {'PASS' if s['all_passed'] else 'FAIL'} ({s['passed']}/{s['maps']} maps; "
-          f"r >= {a.r_min}, max |diff| <= {a.max_diff * 255:.0f}/255)")
+          f"r >= {a.r_min}, max |diff| <= {cmp.format_diff_limit(a.max_diff)})")
     return 0 if s["all_passed"] else 1
 
 
 def cmd_export(a: argparse.Namespace) -> int:
     from . import compare as cmp
 
-    n = cmp.export_reference(a.out, a.dest, a.name, _csv(a.readers), parse_depths(a.depths),
-                             orientations=_csv(a.orientations), reading=a.reading, n_layers=a.layers)
+    readers, depths = _csv(a.readers), parse_depths(a.depths)
+    orientations = _orientations(a.orientations, a.reading)
+    n = cmp.export_reference(a.out, a.dest, a.name, readers, depths, orientations=orientations,
+                             reading=a.reading, n_layers=a.layers)
     print(f"{n} maps written to {a.dest}")
+    expected = len(readers) * len(depths) * len(orientations)
+    if n != expected:
+        print(f"Incomplete export: wrote {n} of {expected} requested maps", file=sys.stderr)
+        return 1
     return 0 if n else 1
 
 
@@ -379,7 +397,8 @@ def cmd_compare_render(a: argparse.Namespace) -> int:
     from . import compare as cmp
 
     report = cmp.compare_renders(a.a, a.b, names=(_csv(a.names) + ["a", "b"])[:2], block_rows=a.block_rows,
-                                 max_shift=a.max_shift, shift_depth=a.shift_depth)
+                                 max_shift=a.max_shift, shift_depth=a.shift_depth,
+                                 report_path=Path(a.report) if a.report else None)
     if a.report:
         cmp.save_render_report(report, a.report)
     print(cmp.render_table(report))

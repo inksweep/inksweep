@@ -239,9 +239,38 @@ normals point both ways. The decision and the measured share are written to `sur
 once into a disk cache; a missing chunk is never cached as zeros, and a chunk missing where the volume's coarse level
 shows data stops the render.
 
+`inksweep compare` checks the selected reference maps' file identities, sizes and timestamps before and after
+reading the maps. If a reference changes, appears or disappears, the comparison stops before writing either report.
+Wait for the export to finish and retry. This check does not lock files or detect changes after the final check.
+
+InkSweep checks the optional diagnostics separately. For `--ref-grey` it checks the reference PNG list and both
+sides of every preview pair before and after reading the images. For `--ref-stats` it checks both statistics files
+across the two reads. Each statistics section, model name and compared field must occur at most once in its
+JSON object. If a file changes or a compared key repeats, InkSweep omits the affected diagnostic and reports a
+note in the JSON, in the Markdown report and on stderr. The raw maps still determine the exit status.
+
+For individual grey images that could not be compared and statistics differences outside the finite float range,
+the terminal shows up to 20 diagnostics of each kind and the Markdown report shows up to 40. The JSON report
+keeps all the details.
+
+Statistics match exact model names first. For seeds 42 and 43, a reader name such as `ink9_s42` also matches
+its recipe name `ink9-42` in either direction when neither name has an exact match. An empty entry still reserves
+its name. A missing measurement appears as `null` in the JSON report.
+
+If a reference model is named `ct` or `ensemble`, its differences appear under `stats.ct.model` or
+`stats.ensemble.model` in the JSON report. The aggregate fields stay at their usual paths, such as `stats.ct.p1`.
+
+For `compare` and `compare-render`, `--report cmp.json` writes JSON to `cmp.json` and a Markdown table to `cmp.md`.
+The `.md` suffix is reserved for the table. Both files replace existing links without writing through them.
+If the table rename fails, InkSweep tries to restore the previous JSON or remove a newly created one.
+A failed restore reports the backup path. The two renames are separate, so rerun after a crash.
+Unavailable measurements appear as JSON `null`, for example when a map is missing or two renders have no shared pixels.
+
 `inksweep compare-render A B` works on any two renders of one mesh (zarr, surface-volume folder or TIFF stack): it
 matches layers by depth label `d = i − L//2`, prints one row per depth, and with `--max-shift N` also correlates the
-d = +1 layer at every offset up to N pixels, which exposes a pixel-centre convention difference. `inksweep export-ct`
+d = +1 layer at every offset up to N pixels, which exposes a pixel-centre convention difference. Use `--shift-depth`
+to select another depth shared by both renders. A radius of zero disables the search. A positive radius must leave
+at least one pixel in each dimension after trimming N pixels from every edge of the common area. `inksweep export-ct`
 writes the CT chunks of an `inksweep render` cache as a local OME-Zarr (hard links for the uncompressed open-data
 volumes), for programs that read the CT from disk.
 
