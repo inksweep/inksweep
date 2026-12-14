@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -62,11 +63,11 @@ class SurfaceVolume:
         """The whole volume (or a row / column crop) as a C-contiguous uint8 numpy array."""
         r0, r1 = rows or (0, self.height)
         c0, c1 = cols or (0, self.width)
-        if isinstance(self.layers, np.ndarray):
-            out = self.layers[:, r0:r1, c0:c1]
-        else:
-            out = np.asarray(self.layers[:, r0:r1, c0:c1])
-        return np.ascontiguousarray(to_uint8(out))
+        out = np.ascontiguousarray(to_uint8(self.layers[:, r0:r1, c0:c1]))
+        # A flipped singleton can still be C-contiguous. Rebuild its strides for torch.from_numpy.
+        if min(out.strides) < 0:
+            return np.frombuffer(out, dtype=out.dtype).reshape(out.shape)
+        return out
 
     def iter_row_blocks(self, block: int = 256) -> Iterator[tuple[int, np.ndarray]]:
         """``(row0, uint8 block (L, rows, W))`` over the whole volume."""
@@ -83,6 +84,8 @@ class SurfaceVolume:
 
 def to_uint8(a: np.ndarray) -> np.ndarray:
     """uint8 as is; uint16 reduced with ``>> 8``; anything else refused."""
+    if np.ma.is_masked(a):
+        raise ValueError("surface has masked voxels. Fill missing values explicitly before conversion")
     a = np.asarray(a)
     if a.dtype == np.uint8:
         return a
@@ -95,12 +98,16 @@ def _open_zarr(path: Path) -> Any:
     import zarr
 
     node = zarr.open(str(path), mode="r")
-    if hasattr(node, "shape"):
+    # Zarr 2 groups expose children as attributes, including a child named "shape".
+    if isinstance(node, zarr.Array):
         return node
     try:
-        return node["0"]
+        level = node["0"]
     except KeyError as exc:
         raise ValueError(f"{path}: zarr group without array '0'") from exc
+    if not isinstance(level, zarr.Array):
+        raise ValueError(f"{path}: zarr group without array '0'")
+    return level
 
 
 def _layer_files(folder: Path) -> list[Path]:
@@ -145,14 +152,42 @@ class TiffStack:
         return np.stack([self._layer(int(i))[rest] if rest else self._layer(int(i)) for i in idx])
 
 
+def _optional_mode(path: Path) -> int | None:
+    """Return None only for an absent entry. A broken link or I/O error must not change the input."""
+    from stat import S_ISLNK
+
+    try:
+        mode = path.stat(follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return None
+    return path.stat().st_mode if S_ISLNK(mode) else mode
+
+
 def read_surface_json(folder: Path) -> dict:
+    from stat import S_ISREG
+
     p = folder / "surface.json"
-    return json.loads(p.read_text()) if p.is_file() else {}
+    mode = _optional_mode(p)
+    if mode is None or not S_ISREG(mode):
+        return {}
+
+    def unique_fields(pairs):
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError(f"{p}: duplicate field {key!r}")
+            fields[key] = value
+        return fields
+
+    meta = json.loads(p.read_text(), object_pairs_hook=unique_fields)
+    if not isinstance(meta, dict):
+        raise ValueError(f"{p}: expected a JSON object")
+    return meta
 
 
 def voxel_size_from_meta(meta: dict) -> Optional[float]:
     for key in VOXEL_KEYS:
-        if key in meta:
+        if key in meta and not isinstance(meta[key], bool):
             try:
                 return float(meta[key])
             except (TypeError, ValueError):
@@ -167,11 +202,12 @@ def open_surface(path: str | os.PathLike, voxel_size_um: Optional[float] = None,
     if not p.exists():
         raise FileNotFoundError(p)
     meta: dict = {}
-    if p.is_dir() and (p / "layers.zarr").exists():
+    if p.is_dir() and _optional_mode(p / "layers.zarr") is not None:
         meta = read_surface_json(p)
         layers, kind = _open_zarr(p / "layers.zarr"), "contract"
-    elif p.is_dir() and (p.suffix == ".zarr" or (p / ".zgroup").exists() or (p / ".zarray").exists()
-                         or (p / "zarr.json").exists()):
+    elif p.is_dir() and (p.suffix == ".zarr" or any(
+        _optional_mode(p / marker) is not None for marker in (".zgroup", ".zarray", "zarr.json")
+    )):
         layers, kind = _open_zarr(p), "zarr"
     elif p.is_dir() and _layer_files(p):
         layers, kind = TiffStack(_layer_files(p)), "tiffdir"
@@ -189,7 +225,16 @@ def open_surface(path: str | os.PathLike, voxel_size_um: Optional[float] = None,
         raise ValueError(f"{p}: not a surface volume (layers.zarr dir, zarr, TIFF-stack dir or multi-page TIFF)")
     if len(layers.shape) != 3:
         raise ValueError(f"{p}: expected (L, H, W), got {tuple(layers.shape)}")
-    vox = voxel_size_um if voxel_size_um is not None else voxel_size_from_meta(meta)
+    if 0 in layers.shape:
+        raise ValueError(f"{p}: expected nonempty (L, H, W), got {tuple(layers.shape)}")
+    if isinstance(voxel_size_um, (bool, np.bool_)):
+        raise ValueError(f"{p}: voxel size must be finite and positive, got {voxel_size_um}")
+    try:
+        vox = voxel_size_from_meta(meta) if voxel_size_um is None else float(voxel_size_um)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{p}: voxel size must be finite and positive") from exc
+    if vox is not None and (not math.isfinite(vox) or vox <= 0):
+        raise ValueError(f"{p}: voxel size must be finite and positive, got {vox}")
     stem = name or (p.name[:-5] if p.name.endswith(".zarr") else p.name)
     return SurfaceVolume(path=p, name=stem, layers=layers, kind=kind, voxel_size_um=vox, meta=meta)
 
