@@ -89,7 +89,14 @@ status is 1 when a check failed; `--json` prints the checks for a bug report.
    bar, at each `--write-depths` depth), `ink/ensemble.tif`, each reader's maps `ink/<reader>/d±NN.tif` (and `blind/`,
    the other orientation, as a control), `ink.json` (everything the run did).
    `inksweep ensemble results --surface sv --write-depths=-2..3` redraws the images at other depths without running
-   the models again.
+   the models again. It uses the saved display orientation and grey-image setting from `ink.json`.
+   Override them with `--display-orientation` and `--grey` or `--no-grey`. Without saved settings,
+   the defaults are reading orientation and grey images enabled.
+   For the scale bar, `--voxel-um` takes priority over current surface metadata. If neither gives a size,
+   the redraw uses the saved voxel size when the resolved surface path, type and dimensions match the run.
+   A matching surface also keeps its saved segment name for grey images and statistics unless you pass
+   `--name`. New runs record the absolute surface path in `ink.json`. For a moved render or an older relative
+   path, repeat any custom `--name` and supply `--voxel-um` if the render has no metadata.
 7. **Other readers:** `--readers readerv3,d9v4c,dnative,hecate,v8in,ink9_s43_50-75k` (the `best9um` list);
    `inksweep readers` lists them all, and your own model fits in as a [plugin](readers.md#writing-a-reader-plugin).
 8. **A render you already have** (a VC3D zarr, a folder of `00.tif`, `01.tif`, …, or a multi-page TIFF) works as
@@ -212,11 +219,19 @@ Output directory:
 | `ink/valid.tif` | pixels with CT data in every layer |
 | `ink.json` | readers, checkpoints (sha256), every setting, timings and GPU memory peaks per map and reader, software versions |
 
+Choose distinct reader names, ignoring case. The ensemble writes its own maps to `ink/ensemble/`, so
+`ensemble` is reserved even for a reader left out of `--ensemble-models`. The recipe calls `ink9_s42`
+and `ink9_s43` `ink9-42` and `ink9-43` in `stats.json`. Avoid using either short name alongside its reader.
+Grey images also reserve `ct`, `ensemble_blind` and each selected reader's short name with `_blind` appended.
+
 **Map values.** The villa readers were trained with label smoothing 0.5, so their outputs sit between 0.25 and 0.75;
 their maps are `clip((p − 0.25) / 0.5, 0, 1)` (the model-card rescale). With `reference_storage` on (default) this is
 computed from the reference's own 8-bit value, `clip((trunc(255 p) − 64) / 128, 0, 1)`, which is exactly what the
 recipe's ensemble reads; Hecate maps are `round(255 p) / 255` on its 9.6 µm grid, resized bilinearly to the render
 grid. `--no-reference-storage` keeps full precision.
+When redrawing villa maps, `settings.reference_storage` in `ink.json` selects the 129-bin histogram (`true`)
+or the full-precision histogram (`false` or missing). Use JSON booleans. A quoted value such as `"false"`
+stops the redraw before it replaces any images.
 
 ## Rendering without VC3D
 

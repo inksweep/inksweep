@@ -78,6 +78,26 @@ def parse_flip(orientation: str) -> tuple[bool, bool]:
             "ud": (True, False), "lr": (False, True)}[orientation]
 
 
+def validate_models(models: Sequence[str], *, grey: bool = True, readers: Sequence[str] = ()) -> None:
+    """Keep reader maps, recipe statistics and grey images distinct on case-insensitive filesystems too."""
+    # The z-score maps go to ink/ensemble/ even if that reader was left out of --ensemble-models.
+    if any(name.casefold() == "ensemble" for name in (*readers, *models)):
+        raise ValueError("reserved ensemble output name: 'ensemble'")
+
+    seen: set[str] = set()
+    outputs = {"ct", "ensemble", "ensemble_blind"} if grey else set()
+    for model in models:
+        if model.casefold() in seen:
+            raise ValueError(f"duplicate ensemble model: {model!r}")
+        seen.add(model.casefold())
+        # The recipe's short name is also a stats.json key when grey images are disabled.
+        short = RECIPE_NAMES.get(model, model).casefold()
+        for key in (short, short + "_blind") if grey else (short,):
+            if key in outputs:
+                raise ValueError(f"conflicting ensemble output name {key!r} for model {model!r}")
+            outputs.add(key)
+
+
 @dataclass
 class EnsembleConfig:
     models: list[str]
@@ -117,9 +137,19 @@ def _ct_stats(surface: iox.SurfaceVolume, write_depths: Sequence[int]) -> tuple[
 
 def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig) -> dict:
     """The recipe's statistics, the ensemble maps and the images; returns the stats dict (also ``ink/stats.json``)."""
+    # A run records histogram modes for all readers, including those outside the ensemble.
+    validate_models(cfg.models, grey=cfg.grey, readers=list(cfg.bins))
     out = Path(out_dir)
     flip = parse_flip(cfg.orientation)
     h, w = surface.height, surface.width
+    if cfg.area is not None:
+        if len(cfg.area) != 4:
+            raise ValueError(f"{out}: preview area {cfg.area} needs four coordinates for a {w}×{h} surface")
+        x0, y0, x1, y1 = cfg.area
+        left, right, _ = slice(x0, x1).indices(w)
+        top, bottom, _ = slice(y0, y1).indices(h)
+        if left >= right or top >= bottom:
+            raise ValueError(f"{out}: preview area {cfg.area} is empty on a {w}×{h} surface")
     valid, (ct_lo, ct_hi), ctx = _ct_stats(surface, sorted(set(cfg.write_depths) | {cfg.display_depth}))
     sub = np.zeros_like(valid)
     sub[SUB // 2::SUB, SUB // 2::SUB] = True
@@ -127,13 +157,14 @@ def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig
     stats: dict = dict(surface=surface.name, H=h, W=w, valid_px=int(valid.sum()),
                        ct=dict(p1=ct_lo, p99_5=ct_hi, layers=ctx["layers"]), models={})
     subs: dict[str, np.ndarray] = {}
+    stat_depths = list(dict.fromkeys(cfg.stat_depths))
     for model in cfg.models:
         villa = cfg.bins.get(model, "fine") == "villa129"
         hist = np.zeros(129 if villa else FINE, np.int64)
         s1 = s2 = 0.0
         n = 0
         ds, sv = [], []
-        for d in cfg.stat_depths:
+        for d in stat_depths:
             p = map_file(out, model, "reading", d)
             if not p.is_file():
                 continue
@@ -290,16 +321,55 @@ def depth_mean(out_dir: str | Path, model: str, offsets: Sequence[int], depths: 
     return name
 
 
-def ensemble_bins(ink_json: dict) -> dict[str, str]:
-    """Which histogram each model's stretch uses, from the readers recorded in ``ink.json``."""
+def ensemble_bins(ink_json: dict, models: Optional[Sequence[str]] = None) -> dict[str, str]:
+    """Choose the stretch histogram for each requested reader, or all readers during a run."""
+    readers = ink_json.get("readers", {})
+    storage = ink_json.get("settings", {}).get("reference_storage", False)
     bins = {}
-    for name, r in ink_json.get("readers", {}).items():
-        spec = r.get("spec", {})
-        emulated = ink_json.get("settings", {}).get("reference_storage") and spec.get("reference_storage") == "u8_floor"
-        bins[name] = "villa129" if emulated and spec.get("calibration") == "label_smoothing_0.5" else "fine"
+    for name in readers if models is None else models:
+        spec = readers.get(name, {}).get("spec", {})
+        villa = spec.get("reference_storage") == "u8_floor" and spec.get("calibration") == "label_smoothing_0.5"
+        if villa and not isinstance(storage, bool):
+            raise ValueError("settings.reference_storage: expected a boolean")
+        bins[name] = "villa129" if villa and storage else "fine"
     return bins
 
 
 def load_ink_json(out_dir: str | Path) -> dict:
+    from stat import S_ISREG
+
     p = Path(out_dir) / "ink.json"
-    return json.loads(p.read_text()) if p.is_file() else {}
+
+    def unique_fields(pairs):
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError(f"duplicate field {key!r}")
+            fields[key] = value
+        return fields
+
+    try:
+        try:
+            info = p.stat()
+        except FileNotFoundError:
+            if p.is_symlink():
+                raise
+            return {}
+        if not S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+        manifest = json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, OSError, RecursionError) as exc:
+        raise RuntimeError(f"{p}: invalid ensemble manifest: {exc}") from exc
+
+    def require_object(value: object, field: str) -> None:
+        if not isinstance(value, dict):
+            location = f"{field}: " if field else ""
+            raise RuntimeError(f"{p}: invalid ensemble manifest: {location}expected a JSON object")
+
+    require_object(manifest, "")
+    for field in ("readers", "settings", "ensemble_settings"):
+        require_object(manifest.get(field, {}), field)
+    for name, reader in manifest.get("readers", {}).items():
+        require_object(reader, f"readers.{name}")
+        require_object(reader.get("spec", {}), f"readers.{name}.spec")
+    return manifest
