@@ -5,6 +5,8 @@ schedule the sliding grid, skip all-zero raw patches, add ``probability * weight
 float32 sums, divide where the weight exceeds 1e-6, clip. Tile phases are reproduced by physically padding the volume
 (``pad_render.py``) and cropping (``merge_tile_phase.py``).
 """
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -12,7 +14,7 @@ from torch import nn
 
 from inksweep import io as iox
 from inksweep.readers.spec import ReaderSpec
-from inksweep.sweep import Sweep, SweepConfig
+from inksweep.sweep import MapRecord, Sweep, SweepConfig
 from inksweep.tiling import hann_window, inside_mask_positions, sliding_positions, v8in_coverage, \
     v8in_gaussian_window, window_indices
 
@@ -117,6 +119,139 @@ def test_exact_map_equals_villa_reference(tmp_path, d, orientation):
     assert rec.tiles > 0
 
 
+@pytest.mark.parametrize("stitch", ["threshold", "clamp", "count"])
+def test_phase_map_reuses_blend_buffer(tmp_path, monkeypatch, stitch):
+    spec = fake_spec(stitch=stitch)
+    vol = synthetic_volume()
+    sweep = Sweep(surface_of(vol), tmp_path, SweepConfig(depths=[0]), device="cpu")
+    model = spec.load(None, sweep.device)
+    zeros = torch.zeros
+    buffers = []
+
+    def track(*args, **kwargs):
+        t = zeros(*args, **kwargs)
+        if t.shape == vol.shape[1:] and t.dtype == torch.float32:
+            buffers.append(t)
+        return t
+
+    monkeypatch.setattr(torch, "zeros", track)
+    result, n = sweep.phase_map(spec, model, 0, "reverse", (0, 0), 0, model, 3)
+    assert n > 0
+    assert any(result.data_ptr() == t.data_ptr() for t in buffers)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_small_phase_map_releases_tile_padding(tmp_path, empty):
+    vol = synthetic_volume(h=9, w=18)
+    if empty:
+        vol.fill(0)
+    spec = fake_spec()
+    sweep = Sweep(surface_of(vol), tmp_path, SweepConfig(depths=[0], mode="exact"), device="cpu")
+    model = spec.load(None, sweep.device)
+    result, n = sweep.phase_map(spec, model, 0, "reverse", (0, 0), 0, model, 3)
+    assert n == (0 if empty else 1)
+    assert result.untyped_storage().nbytes() == result.numel() * result.element_size()
+    np.testing.assert_array_equal(result.numpy(), villa_reference_map(vol, 0, "reverse"))
+
+
+def test_releases_tile_group_before_preprocessing_next(tmp_path):
+    import weakref
+
+    spec = fake_spec()
+    preprocess = spec.preprocess
+    groups = []
+
+    def track(tiles):
+        assert not groups or groups[-1]() is None
+        inputs = preprocess(tiles)
+        groups.append(weakref.ref(inputs))
+        return inputs
+
+    spec.preprocess = track
+    cfg = SweepConfig(depths=[0], group_bytes=1)  # one batch per group
+    vol = synthetic_volume()
+    raw, _, _ = run_one(tmp_path, vol, spec, cfg, 0, "reverse")
+    assert len(groups) > 1
+    np.testing.assert_array_equal(raw, villa_reference_map(vol, 0, "reverse"))
+
+
+@pytest.mark.parametrize("layers", [0, 1, 11])
+def test_cpu_occupancy_reuses_reduction_buffer(tmp_path, monkeypatch, layers):
+    vol = np.zeros((layers, 16, 16), dtype=np.uint8)
+    if layers:
+        vol[-1] = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    original = vol.copy()
+    reduced = []
+    amax = torch.Tensor.amax
+
+    def track(t, *args, **kwargs):
+        result = amax(t, *args, **kwargs)
+        reduced.append(result.data_ptr())
+        return result
+
+    monkeypatch.setattr(torch.Tensor, "amax", track)
+    sweep = Sweep(surface_of(vol), tmp_path, SweepConfig(depths=[0]), device="cpu")
+    if layers:
+        assert reduced == [sweep.occupancy.data_ptr()]
+    assert sweep.occupancy.dtype == torch.bool
+    assert sweep.occupancy.numpy().tobytes() == original.any(axis=0).tobytes()
+    sweep.occupancy.logical_not_()
+    np.testing.assert_array_equal(vol, original)
+
+
+def test_occupancy_is_boolean_across_all_layers(tmp_path):
+    vol = np.zeros((11, 16, 16), dtype=np.uint8)
+    vol[0] = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    vol[-1, 0, 1] = 1
+    vol[0, 0, 1] = 0
+    sweep = Sweep(surface_of(vol), tmp_path, SweepConfig(depths=[0]), device="cpu")
+    assert sweep.occupancy.dtype == torch.bool
+    np.testing.assert_array_equal(sweep.occupancy.numpy(), (vol != 0).any(axis=0))
+
+
+@pytest.mark.parametrize("orientation", ["forward", "reverse"])
+@pytest.mark.parametrize("pad", [(3, 0), (0, 7), (3, 7)])
+def test_padded_native_canvas_skips_intermediate_window(tmp_path, monkeypatch, orientation, pad):
+    vol = synthetic_volume()
+    sweep = Sweep(surface_of(vol), tmp_path, SweepConfig(depths=[1]), device="cpu")
+    layers = window_indices(len(vol), 1, W_LAYERS, orientation)
+    expected = np.pad(vol[layers], ((0, 0), (pad[0], 0), (pad[1], 0)))
+
+    def reject_gather(*args, **kwargs):
+        pytest.fail("gathering the window before padding allocates a second canvas")
+
+    monkeypatch.setattr(torch.Tensor, "index_select", reject_gather)
+    result = sweep.canvas(fake_spec(), 1, orientation, pad)
+    assert result.is_contiguous()
+    np.testing.assert_array_equal(result.numpy(), expected)
+
+
+@pytest.mark.parametrize("mode", ["exact", "fast"])
+def test_reverse_resampled_canvas_reuses_window(tmp_path, monkeypatch, mode):
+    from dataclasses import replace
+
+    from inksweep import sweep as engine
+
+    cfg = SweepConfig(depths=[0], mode=mode, resample_threads=1)
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, cfg, device="cpu")
+    spec = replace(fake_spec(), voxel_size_um=12.0)
+    pad = (8, 20)
+    forward = sweep.canvas(spec, 0, "forward", pad)
+    name = "resample_window_cpu" if mode == "exact" else "resample_window_gpu"
+    resample = getattr(engine, name)
+    windows = []
+
+    def record(*args, **kwargs):
+        result = resample(*args, **kwargs)
+        windows.append(torch.as_tensor(result))
+        return result
+
+    monkeypatch.setattr(engine, name, record)
+    reverse = sweep.canvas(spec, 0, "reverse", pad)
+    assert torch.equal(reverse, forward.flip(0))
+    assert reverse.data_ptr() == windows[0].data_ptr()
+
+
 def test_orientation_changes_the_map(tmp_path):
     vol = synthetic_volume(1)
     cfg = SweepConfig(depths=[0], orientations=("forward", "reverse"), mode="exact")
@@ -124,6 +259,23 @@ def test_orientation_changes_the_map(tmp_path):
     r, _, _ = run_one(tmp_path, vol, fake_spec(), cfg, 0, "reverse", sub="r")
     assert not np.array_equal(f, r)
     assert np.array_equal(r, villa_reference_map(vol, 0, "reverse"))
+
+
+def test_two_phase_mean_without_stack(tmp_path, monkeypatch):
+    cfg = SweepConfig(depths=[0], phases=((0, 0), (1, 2)), phase_merge="mean")
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, cfg, device="cpu")
+    a = torch.linspace(0, 1, 35).reshape(5, 7)
+    b = torch.linspace(1, 0, 54).reshape(6, 9)[1:, 2:]
+    originals = [a.clone(), b.clone()]
+    expected = torch.stack(originals).mean(0)
+
+    def unexpected_stack(*args, **kwargs):
+        pytest.fail("two phases should only allocate the output map")
+
+    monkeypatch.setattr(torch, "stack", unexpected_stack)
+    result = sweep.merge(fake_spec(), [a, b])
+    assert torch.equal(result, expected)
+    assert torch.equal(a, originals[0]) and torch.equal(b, originals[1])
 
 
 def test_virtual_padding_equals_physical_padding(tmp_path):
@@ -231,6 +383,103 @@ def test_resume_markers_and_digest(tmp_path):
         Sweep(surface_of(vol), tmp_path / "res", other, device="cpu").run_reader(spec, None)
 
 
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")),
+])
+@pytest.mark.parametrize("artifact", ["raw", "phase"])
+def test_resume_regenerates_missing_requested_artifact(tmp_path, device, artifact):
+    surf = surface_of(synthetic_volume(9))
+    spec = fake_spec()
+    phases = ((0, 0), (4, 4)) if artifact == "phase" else ((0, 0),)
+    merge = "mean" if len(phases) > 1 else "none"
+    initial = SweepConfig(depths=[0], orientations=("reverse",), phases=phases, phase_merge=merge, keep_raw=False)
+    sweep = Sweep(surf, tmp_path, initial, device=device)
+    assert len(sweep.run_reader(spec, None)) == 1
+    assert sweep.run_reader(spec, None) == []
+    saved_map = iox.read_tif(sweep.map_path(spec, "reading", 0))
+
+    requested = SweepConfig(depths=[0], orientations=("reverse",), phases=phases, phase_merge=merge,
+                            keep_raw=artifact == "raw", keep_phases=artifact == "phase")
+    resumed = Sweep(surf, tmp_path, requested, device=device)
+    paths = ([resumed.raw_path(spec, "reading", 0, pad) for pad in phases]
+             if artifact == "phase" else [resumed.raw_path(spec, "reading", 0)])
+    assert all(not path.exists() for path in paths)
+    assert len(resumed.run_reader(spec, None)) == 1
+    assert all(path.is_file() for path in paths)
+    assert np.array_equal(iox.read_tif(resumed.map_path(spec, "reading", 0)), saved_map)
+    assert resumed.run_reader(spec, None) == []
+
+    paths[-1].unlink()
+    assert len(resumed.run_reader(spec, None)) == 1
+    assert all(path.is_file() for path in paths)
+    assert resumed.run_reader(spec, None) == []
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")),
+])
+def test_resume_rejects_reversed_reading_orientation(tmp_path, device):
+    surf = surface_of(synthetic_volume(9))
+    spec = fake_spec()
+    original = SweepConfig(depths=[0], orientations=("reverse",), reading="reverse")
+    first = Sweep(surf, tmp_path / "original", original, device=device)
+    assert first.run_reader(spec, None)[0].orientation == "reverse"
+    assert first.run_reader(spec, None) == []
+    old_map = first.map_path(spec, "reading", 0)
+    saved = old_map.read_bytes()
+
+    changed = SweepConfig(depths=[0], orientations=("forward",), reading="forward")
+    with pytest.raises(RuntimeError, match="made for orientation 'reverse'"):
+        Sweep(surf, first.out, changed, device=device).run_reader(spec, None)
+    assert old_map.read_bytes() == saved
+
+    fresh = Sweep(surf, tmp_path / "fresh", changed, device=device)
+    assert fresh.run_reader(spec, None)[0].orientation == "forward"
+    assert not np.array_equal(iox.read_tif(fresh.map_path(spec, "reading", 0)), iox.read_tif(old_map))
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")),
+])
+def test_sweep_orientation_override_validated_before_writing(tmp_path, device):
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, SweepConfig(depths=[0]), device=device)
+    spec = fake_spec()
+    for orientations, message in [
+        ((), "at least one orientation"),
+        (("reverse", "reverse"), "duplicate sweep orientations"),
+        (("reverse", "invalid"), "orientation 'invalid'"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            sweep.run_reader(spec, None, orientations=orientations)
+        assert not list(tmp_path.rglob("*.tif"))
+
+    records = sweep.run_reader(spec, None, orientations=("reverse", "forward"))
+    assert [record.orientation for record in records] == ["reverse", "forward"]
+    assert [record.tiles for record in records] == [24, 24]
+    assert all(sweep.map_path(spec, side, 0).is_file() for side in ("reading", "blind"))
+
+
+def test_sweep_config_rejects_empty_depths():
+    with pytest.raises(ValueError, match="at least one depth"):
+        SweepConfig(depths=[]).validate()
+
+
+def test_sweep_reader_rejects_empty_depth_override(tmp_path):
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, SweepConfig(depths=[0]), device="cpu")
+    with pytest.raises(ValueError, match="at least one depth"):
+        sweep.run_reader(fake_spec(), None, depths=[])
+    assert not list(tmp_path.rglob("*.tif"))
+
+
+def test_sweep_config_rejects_duplicate_orientations():
+    cfg = SweepConfig(depths=[0], orientations=("reverse", "reverse"))
+    with pytest.raises(ValueError, match="duplicate sweep orientations"):
+        cfg.validate()
+
+
 class CountingDepthWeighted(DepthWeighted):
     """Records the batch size of every forward pass."""
 
@@ -258,6 +507,27 @@ def reference_batch_sizes(vol, d, orientation, batch):
     return sizes
 
 
+@pytest.mark.parametrize("mode", ["exact", "fast"])
+@pytest.mark.parametrize("size", [-1, 0])
+def test_reject_nonpositive_reader_batch(tmp_path, mode, size):
+    spec = fake_spec()
+    if mode == "exact":
+        spec.reference_batch = size
+    else:
+        spec.options["fast_batch"] = size
+    cfg = SweepConfig(depths=[0], orientations=("reverse",), mode=mode)
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, cfg, device="cpu")
+    with pytest.raises(ValueError, match="batch size must be positive"):
+        sweep.run_reader(spec, None)
+    assert not sweep.done_path(spec, "reading", 0).exists()
+    assert not sweep.map_path(spec, "reading", 0).exists()
+
+    # An explicit batch overrides the reader default.
+    cfg.batch = 2
+    assert sweep.run_reader(spec, None)[0].tiles > 0
+    assert sweep.run_reader(spec, None) == []
+
+
 def test_exact_mode_keeps_reference_batch_composition(tmp_path):
     vol = synthetic_volume(10)
     vol[3:, 34:70, 60:101] = 0                          # data only in layers 0-2: scheduled, but the d=0 window
@@ -272,3 +542,330 @@ def test_exact_mode_keeps_reference_batch_composition(tmp_path):
     model2 = CountingDepthWeighted(W_LAYERS)
     Sweep(surface_of(vol), tmp_path / "bf", fast, device="cpu").run_map(spec, model2, 0, "reverse")
     assert sum(model2.batches) == sum(model.batches) and max(model2.batches) <= 5
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")),
+])
+def test_fast_resume_checks_effective_batch(tmp_path, device):
+    surf = surface_of(synthetic_volume(9))
+    spec = fake_spec()
+    spec.options["fast_batch"] = 2
+    spec.forward = lambda _module, x: torch.full_like(x[:, 0, 0], float(x.shape[0]))
+    cfg = dict(depths=[0], orientations=("reverse",), mode="fast", precision="fp32")
+
+    first = Sweep(surf, tmp_path / "original", SweepConfig(**cfg, batch=2), device=device)
+    assert first.run_reader(spec, None)[0].tiles > 0
+    old_map = first.map_path(spec, "reading", 0)
+    old_marker = first.done_path(spec, "reading", 0)
+    saved_map, saved_marker = old_map.read_bytes(), old_marker.read_bytes()
+
+    for batch in (None, 0, 2):
+        compatible = Sweep(surf, first.out, SweepConfig(**cfg, batch=batch), device=device)
+        assert compatible.run_reader(spec, None) == []
+
+    changed = SweepConfig(**cfg, batch=3)
+    fresh = Sweep(surf, tmp_path / "fresh", changed, device=device)
+    assert fresh.run_reader(spec, None)[0].tiles > 0
+    assert not np.array_equal(iox.read_tif(fresh.map_path(spec, "reading", 0)), iox.read_tif(old_map))
+
+    with pytest.raises(RuntimeError, match="made with batch 2, requested 3"):
+        Sweep(surf, first.out, changed, device=device).run_reader(spec, None)
+    assert old_map.read_bytes() == saved_map
+    assert old_marker.read_bytes() == saved_marker
+
+
+@pytest.mark.parametrize("mode", ["exact", "fast"])
+def test_resume_checks_tile_group_limit(tmp_path, mode):
+    spec = fake_spec()
+    surf = surface_of(synthetic_volume())
+    tile_bytes = W_LAYERS * TILE * TILE * 4
+
+    def sweep(budget):
+        cfg = SweepConfig(depths=[0], orientations=("reverse",), mode=mode, precision="fp32",
+                          batch=2, group_bytes=budget)
+        return Sweep(surf, tmp_path, cfg, device="cpu")
+
+    first = sweep(1)
+    assert len(first.run_reader(spec, None)) == 1
+    marker = first.done_path(spec, "reading", 0)
+    raw = first.raw_path(spec, "reading", 0)
+    saved = marker.read_bytes(), raw.read_bytes()
+    assert sweep(2 * tile_bytes + 1).run_reader(spec, None) == []  # same two-tile minimum
+    with pytest.raises(RuntimeError, match="group limit 2, requested 4"):
+        sweep(4 * tile_bytes).run_reader(spec, None)
+    assert (marker.read_bytes(), raw.read_bytes()) == saved
+
+    legacy = json.loads(marker.read_bytes())
+    assert legacy.pop("group_tiles") == 2
+    iox.write_json(marker, legacy)
+    assert len(first.run_reader(spec, None)) == 1
+    assert first.run_reader(spec, None) == []
+
+
+@pytest.mark.parametrize("phases", [(), ((1,),), ((1, -1),), ((1, 0.5),)])
+def test_run_rejects_invalid_phases_before_preparation(tmp_path, monkeypatch, phases):
+    from inksweep.runner import run
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("opened surface before validating phases")
+
+    monkeypatch.setattr(iox, "open_surface", unexpected_open)
+    out = tmp_path / "sweep"
+    cfg = SweepConfig(depths=[0], phases=phases)
+    with pytest.raises(ValueError, match="at least one phase|two nonnegative integers"):
+        run("unused", str(out), ["fake"], cfg, devices=("cpu",))
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("merge", ["mean", "select"])
+def test_repeated_pads_only_conflict_when_saving_phases(merge):
+    cfg = SweepConfig(depths=[0], phases=((0, 0), (0, 0)), phase_merge=merge)
+    cfg.validate()
+    cfg.keep_phases = True
+    with pytest.raises(ValueError, match="distinct phase pads"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("mode", ["exact", "fast"])
+def test_compile_padding_and_resume(tmp_path, mode):
+    spec = fake_spec()
+    surface = surface_of(synthetic_volume(h=32, w=32))
+    seen = []
+
+    class RecordBatch(nn.Module):
+        def forward(self, x):
+            seen.append(len(x))
+            return x.mean(2)
+
+    def run(folder, flag):
+        cfg = SweepConfig(depths=[0], orientations=("reverse",), mode=mode, batch=4, compile=flag)
+        sweep = Sweep(surface, tmp_path / folder, cfg, device="cpu")
+        # Supply a prepared module to test the engine's batch shapes without invoking the compiler.
+        sweep.run_reader(spec, None, module=RecordBatch().eval())
+
+    run("fresh", True)
+    assert seen == [4 if mode == "fast" else 1]
+    seen.clear()
+    for flag in (False, True, True, False):
+        run("resume", flag)
+    assert seen == ([1, 4, 1] if mode == "fast" else [1])
+
+
+@pytest.mark.parametrize("mode", ["exact", "fast"])
+def test_channels_last_resume(tmp_path, mode):
+    spec = fake_spec()
+    surface = surface_of(synthetic_volume(h=32, w=32))
+
+    def run(channels_last):
+        cfg = SweepConfig(depths=[0], orientations=("reverse",), mode=mode, channels_last=channels_last)
+        sweep = Sweep(surface, tmp_path, cfg, device="cpu")
+        return len(sweep.run_reader(spec, None))
+
+    counts = [run(flag) for flag in (False, True, True, False)]
+    assert counts == ([1, 1, 0, 1] if mode == "fast" else [1, 0, 0, 0])
+
+
+@pytest.mark.parametrize("mode", ["exact", "fast"])
+@pytest.mark.parametrize("prune", [False, True])
+def test_select_resume_rebuilds_after_pruning_change(tmp_path, mode, prune):
+    vol = synthetic_volume(3)
+    mask = np.zeros(vol.shape[1:], bool)
+    mask[30:38, 40:50] = True
+    spec = fake_spec()
+
+    class BatchMean(nn.Module):
+        def forward(self, x):
+            return x.mean(2) - x.mean()
+
+    def run(folder, use_masks):
+        cfg = SweepConfig(depths=[0], orientations=("reverse",), phases=((0, 0), (8, 20)),
+                          phase_merge="select", mode=mode, batch=4, need_masks=use_masks)
+        sweep = Sweep(surface_of(vol), tmp_path / folder, cfg, device="cpu", phase_mask=mask)
+        records = sweep.run_reader(spec, None, module=BatchMean().eval())
+        return records, sweep.raw_path(spec, "reading", 0).read_bytes()
+
+    _, original = run("resume", prune)
+    _, expected = run("fresh", not prune)
+    if mode == "fast":
+        assert original != expected  # the batch mean changes when individual tiles are dropped
+    records, actual = run("resume", not prune)
+    assert len(records) == 1
+    assert actual == expected
+    assert run("resume", not prune) == ([], expected)
+
+
+def test_full_phase_request_rebuilds_pruned_tiffs(tmp_path):
+    vol = synthetic_volume(3)
+    mask = np.zeros(vol.shape[1:], bool)
+    mask[30:38, 40:50] = True
+    spec = fake_spec()
+    pad = (8, 20)
+
+    def sweep(folder, prune):
+        cfg = SweepConfig(depths=[0], orientations=("reverse",), phases=((0, 0), pad),
+                          phase_merge="select", need_masks=prune, keep_phases=True)
+        return Sweep(surface_of(vol), tmp_path / folder, cfg, device="cpu", phase_mask=mask)
+
+    pruned = sweep("resume", True)
+    pruned.run_reader(spec, None)
+    phase = pruned.raw_path(spec, "reading", 0, pad)
+    original_phase = phase.read_bytes()
+    merged = pruned.map_path(spec, "reading", 0).read_bytes()
+    full = sweep("fresh", False)
+    full.run_reader(spec, None)
+    expected = full.raw_path(spec, "reading", 0, pad).read_bytes()
+    assert original_phase != expected
+    assert full.map_path(spec, "reading", 0).read_bytes() == merged
+
+    resumed = sweep("resume", False)
+    assert len(resumed.run_reader(spec, None)) == 1
+    assert phase.read_bytes() == expected
+    assert resumed.run_reader(spec, None) == []
+    assert len(pruned.run_reader(spec, None)) == 1
+    assert phase.read_bytes() == original_phase
+    assert pruned.run_reader(spec, None) == []
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")),
+])
+@pytest.mark.parametrize("damage", ["orphan", "empty", "truncated", "interrupted", "first_write"])
+def test_repair_only_incomplete_depth(tmp_path, monkeypatch, device, damage):
+    vol = synthetic_volume(9)
+    spec = fake_spec()
+    phases = ((0, 0), (4, 4))
+
+    def sweep(keep=True, checkpoint="A"):
+        cfg = SweepConfig(depths=[0, 1], orientations=("reverse",), phases=phases, phase_merge="mean",
+                          keep_raw=keep, keep_phases=keep)
+        return Sweep(surface_of(vol), tmp_path, cfg, device=device, checkpoint_hashes={spec.name: [checkpoint]})
+
+    original = sweep()
+    original.run_reader(spec, None, depths=[0] if damage == "first_write" else [0, 1])
+
+    def outputs(depth):
+        return [original.map_path(spec, "reading", depth), original.raw_path(spec, "reading", depth),
+                *(original.raw_path(spec, "reading", depth, pad) for pad in phases)]
+
+    sibling = outputs(0) + [original.done_path(spec, "reading", 0)]
+    before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in sibling]
+    paths = outputs(1)
+    marker = original.done_path(spec, "reading", 1)
+    if damage != "first_write":
+        expected = [p.read_bytes() for p in paths]
+    if damage == "orphan":
+        paths[0].unlink()
+        assert [r.depth for r in sweep(keep=False).run_reader(spec, None)] == [1]
+        assert [p.read_bytes() for p in paths] == expected
+        assert sweep(keep=False).run_reader(spec, None) == []
+    elif damage == "empty":
+        paths[0].write_bytes(b"")
+    elif damage == "truncated":
+        paths[-1].write_bytes(expected[-1][:len(expected[-1]) // 2])
+    else:
+        if damage == "interrupted":
+            paths[1].unlink()
+        write = iox.write_json
+
+        def interrupt(path, record):
+            if path == marker and not record.get("write_pending"):
+                raise InterruptedError("before completion")
+            return write(path, record)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(iox, "write_json", interrupt)
+            with pytest.raises(InterruptedError, match="before completion"):
+                sweep().run_reader(spec, None)
+        if damage == "first_write":
+            expected = [p.read_bytes() for p in paths]
+        with pytest.raises(RuntimeError, match="different checkpoints"):
+            sweep(checkpoint="B").run_reader(spec, None, depths=[1])
+
+    assert [r.depth for r in sweep().run_reader(spec, None)] == [1]
+    assert [p.read_bytes() for p in paths] == expected
+    assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in sibling] == before
+    assert sweep().run_reader(spec, None) == []
+
+
+@pytest.mark.parametrize("artifact", ["map", "raw", "phase"])
+def test_verified_resume_repairs_same_size_damage(tmp_path, monkeypatch, artifact):
+    spec = fake_spec()
+    cfg = SweepConfig(depths=[0], orientations=("reverse",), phases=((0, 0), (4, 4)),
+                      phase_merge="mean", keep_phases=True)
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, cfg, device="cpu")
+    sweep.run_reader(spec, None)
+    cfg.verify_output_hashes = True
+    assert [r.depth for r in sweep.run_reader(spec, None)] == [0]  # no digests yet
+    assert sweep.run_reader(spec, None) == []
+
+    path = {"map": sweep.map_path(spec, "reading", 0),
+            "raw": sweep.raw_path(spec, "reading", 0),
+            "phase": sweep.raw_path(spec, "reading", 0, (4, 4))}[artifact]
+    expected = path.read_bytes()
+    path.write_bytes(expected[:-1] + bytes([expected[-1] ^ 1]))
+    cfg.verify_output_hashes = False
+    with monkeypatch.context() as fast:
+        fast.setattr(iox, "sha256_file", lambda p: pytest.fail(f"unexpected hash of {p}"))
+        assert sweep.run_reader(spec, None) == []
+
+    cfg.verify_output_hashes = True
+    if artifact == "phase":
+        cfg.keep_phases = False
+        assert sweep.run_reader(spec, None) == []
+        cfg.keep_phases = True
+    assert [r.depth for r in sweep.run_reader(spec, None)] == [0]
+    assert path.read_bytes() == expected
+    assert sweep.run_reader(spec, None) == []
+
+
+@pytest.mark.parametrize("hashes", [None, [], {}, 42, "ab", "g" * 64, "F" * 64])
+def test_default_resume_rejects_invalid_digest(tmp_path, monkeypatch, hashes):
+    spec = fake_spec()
+    cfg = SweepConfig(depths=[0], orientations=("reverse",), keep_raw=False)
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, cfg, device="cpu")
+    sweep.run_reader(spec, None)
+    marker = sweep.done_path(spec, "reading", 0)
+    rec = json.loads(marker.read_bytes())
+    monkeypatch.setattr(iox, "sha256_file", lambda p: pytest.fail(f"unexpected hash of {p}"))
+    assert sweep.is_done(spec, "reverse", 0)  # no hashes recorded
+    if isinstance(hashes, (int, str)):
+        hashes = {rec["files"]["map"]: hashes}
+    rec["output_sha256"] = hashes
+    iox.write_json(marker, rec)
+    assert not sweep.is_done(spec, "reverse", 0)
+
+
+@pytest.mark.parametrize("artifact", ["map", "raw", "phase"])
+def test_default_resume_repairs_only_requested_digest(tmp_path, monkeypatch, artifact):
+    spec = fake_spec()
+    cfg = SweepConfig(depths=[0, 1], orientations=("reverse",), phases=((0, 0), (4, 4)),
+                      phase_merge="mean", keep_phases=True, verify_output_hashes=True)
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, cfg, device="cpu")
+    sweep.run_reader(spec, None)
+    marker = sweep.done_path(spec, "reading", 1)
+    rec = json.loads(marker.read_bytes())
+    key = rec["phase_outputs"][-1] if artifact == "phase" else rec["files"][artifact]
+    del rec["output_sha256"][key]
+    iox.write_json(marker, rec)
+
+    cfg.verify_output_hashes = False
+    monkeypatch.setattr(iox, "sha256_file", lambda p: pytest.fail(f"unexpected hash of {p}"))
+    cfg.keep_raw = cfg.keep_phases = False
+    assert sweep.is_done(spec, "reverse", 1) == (artifact != "map")
+    cfg.keep_raw = cfg.keep_phases = True
+    assert [r.depth for r in sweep.run_reader(spec, None)] == [1]
+    assert sweep.run_reader(spec, None) == []
+
+
+@pytest.mark.parametrize("seconds, display", [(87.04, "0.29"), (12500.0, "0.002"), (0.0, "-")])
+def test_reader_logs_tile_rate(tmp_path, monkeypatch, caplog, seconds, display):
+    cfg = SweepConfig(depths=[0], orientations=("reverse",))
+    sweep = Sweep(surface_of(synthetic_volume()), tmp_path, cfg, device="cpu")
+    rec = MapRecord("fake", "reverse", "reading", 0, seconds=seconds, tiles=25, shape_model=(70, 101))
+    monkeypatch.setattr(sweep, "run_map", lambda *args: rec)
+    with caplog.at_level("INFO", logger="inksweep"):
+        sweep.run_reader(fake_spec(), None)
+    assert f"({display} tiles/s)" in caplog.text

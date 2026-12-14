@@ -12,7 +12,7 @@ Accepted inputs (:func:`open_surface`):
 
 Layer ``i`` is taken to sit at depth ``d = i - L // 2`` (the contract); nothing is reordered on reading.
 
-Writers are atomic (temporary file, then rename), so a killed run never leaves a truncated map behind.
+File writers publish by atomic rename. Zarr writers stage the full stack before publishing it.
 """
 from __future__ import annotations
 
@@ -20,9 +20,13 @@ import hashlib
 import json
 import os
 import re
+import stat
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any, Iterator, Optional, Sequence
+from uuid import uuid4
 
 import numpy as np
 
@@ -232,9 +236,24 @@ def load_phase_mask(spec: str, shape: tuple[int, int]) -> np.ndarray:
 
 
 # ----------------------------------------------------------------------------------------------- outputs
-def _atomic(path: Path) -> Path:
+@contextmanager
+def atomic_path(path: Path) -> Iterator[Path]:
+    """Publish a neighboring temporary file on successful exit."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    return path.with_name(f".{path.name}.{os.getpid()}.part{path.suffix}")
+    tmp = path.with_name(f".{path.name}.{uuid4().hex}.part{path.suffix}")
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    finally:
+        # Replacing a hard link with another link to the same inode can be a no-op.
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def write_bytes(path: Path, data: bytes) -> None:
+    """Write bytes and publish them atomically."""
+    with atomic_path(path) as tmp:
+        tmp.write_bytes(data)
 
 
 def write_tif(path: str | os.PathLike, array: np.ndarray, compression: Optional[str] = "zlib") -> Path:
@@ -242,9 +261,8 @@ def write_tif(path: str | os.PathLike, array: np.ndarray, compression: Optional[
     import tifffile
 
     path = Path(path)
-    tmp = _atomic(path)
-    tifffile.imwrite(tmp, np.ascontiguousarray(array), compression=compression)
-    os.replace(tmp, path)
+    with atomic_path(path) as tmp:
+        tifffile.imwrite(tmp, np.ascontiguousarray(array), compression=compression)
     return path
 
 
@@ -259,18 +277,249 @@ def write_png(path: str | os.PathLike, image: np.ndarray, level: int = 3) -> Pat
     import cv2
 
     path = Path(path)
-    tmp = _atomic(path)
-    if not cv2.imwrite(str(tmp), np.ascontiguousarray(image), [cv2.IMWRITE_PNG_COMPRESSION, int(level)]):
-        raise OSError(f"could not write {path}")
-    os.replace(tmp, path)
+    with atomic_path(path) as tmp:
+        if not cv2.imwrite(str(tmp), np.ascontiguousarray(image), [cv2.IMWRITE_PNG_COMPRESSION, int(level)]):
+            raise OSError(f"could not write {path}")
     return path
+
+
+def receipt_path(out: Path, reader: str, side: str, depth: int) -> Path:
+    from .tiling import depth_tag
+
+    return out / "ink" / reader / ".done" / f"{side}_{depth_tag(depth)}.json"
+
+
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate field {key!r}")
+        fields[key] = value
+    return fields
+
+
+def read_receipt(path: Path, reader: str, side: str, depth: int) -> Optional[dict]:
+    """Missing markers are allowed for imported maps. A broken marker is not an import."""
+    try:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+        rec = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+        if not isinstance(rec, dict):
+            raise ValueError("expected a JSON object")
+        if rec.get("device") is not None and not isinstance(rec["device"], str):
+            raise ValueError("device must be a string")
+        for flag in ("pending", "write_pending"):
+            if flag in rec and not isinstance(rec[flag], bool):
+                raise ValueError(f"{flag} must be a boolean")
+        for key, value in (("reader", reader), ("side", side), ("depth", int(depth))):
+            if key in rec and (type(rec[key]) is not type(value) or rec[key] != value):
+                raise ValueError(f"expected {key} {value!r}, got {rec[key]!r}")
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RuntimeError(f"{path}: invalid completion receipt ({exc}). "
+                           "Restore a valid receipt or use a new output folder") from exc
+    return rec
+
+
+def matches_receipt(out: Path, tiff: Path, rec: dict, *, verify_hash: bool) -> bool:
+    """Check only the selected TIFF, without decoding the image on resume."""
+    try:
+        info = tiff.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        return False
+    key = str(tiff.relative_to(out))
+    if "file_sizes" in rec:
+        sizes = rec["file_sizes"]
+        size = sizes.get(key) if isinstance(sizes, dict) else None
+        if type(size) is not int or size != info.st_size:
+            return False
+    if verify_hash or "output_sha256" in rec:
+        hashes = rec.get("output_sha256")
+        expected = hashes.get(key) if isinstance(hashes, dict) else None
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            return False
+        if verify_hash and sha256_file(tiff) != expected:
+            return False
+    return True
+
+
+def require_published_map(out: Path, reader: str, side: str, depth: int, tiff: Path, *,
+                          raw: bool = False) -> Optional[dict]:
+    """Check a published map and return its receipt, if recorded."""
+    path = receipt_path(out, reader, side, depth)
+    rec = read_receipt(path, reader, side, depth)
+    if rec is None:
+        return None
+    if rec.get("write_pending") or rec.get("pending"):
+        raise RuntimeError(f"{path}: map write is pending. Resume the original sweep before using this map")
+    files = rec.get("files")
+    key = "raw" if raw else "map"
+    if "files" in rec and (not isinstance(files, dict) or files.get(key) != str(tiff.relative_to(out))):
+        raise RuntimeError(f"{path}: no recorded {key} at {tiff}. Resume the original sweep")
+    for field in ("surface_digest", "surface_layers_digest"):
+        if field in rec and (not isinstance(rec[field], str) or not re.fullmatch(r"[0-9a-f]{64}", rec[field])):
+            raise RuntimeError(f"{path}: invalid {field}. Restore the receipt or use a new output folder")
+    if "surface_layers_digest" in rec and "surface_digest" not in rec:
+        raise RuntimeError(f"{path}: missing surface_digest. Restore the receipt or use a new output folder")
+    hashed = "output_sha256" in rec
+    if not matches_receipt(out, tiff, rec, verify_hash=hashed):
+        hint = " with --verify-output-hashes" if hashed else ""
+        raise RuntimeError(f"{path}: missing or damaged output {tiff}. Resume the original sweep{hint}")
+    return rec
+
+
+def _volume_header(shape: tuple[int, int, int], voxel_um: float) -> bytes:
+    return json.dumps([shape, float(voxel_um)]).encode()
+
+
+def surface_digest(volume: np.ndarray | TiffStack, voxel_um: float) -> str:
+    """Hash loaded voxels in sweep order without making a contiguous copy of the entire volume."""
+    digest = hashlib.sha256(_volume_header(volume.shape, voxel_um))
+    if isinstance(volume, np.ndarray) and volume.dtype == np.uint8 and volume.flags.c_contiguous:
+        digest.update(volume)
+    else:
+        for i in range(volume.shape[0]):
+            digest.update(np.ascontiguousarray(to_uint8(volume[i])))
+    return digest.hexdigest()
+
+
+class SurfaceLayersDigest:
+    """Hash normalized voxels in row blocks, independent of block size and storage layout."""
+
+    def __init__(self, shape: tuple[int, int, int], voxel_um: float) -> None:
+        self._header = json.dumps(["layers-v1", shape, float(voxel_um)]).encode()
+        self._layers = [hashlib.sha256() for _ in range(shape[0])]
+
+    def update(self, block: np.ndarray) -> None:
+        for digest, rows in zip(self._layers, block, strict=True):
+            digest.update(rows)
+
+    def hexdigest(self) -> str:
+        result = hashlib.sha256(self._header)
+        for layer in self._layers:
+            result.update(layer.digest())
+        return result.hexdigest()
+
+    def checked_volume_digest(self, volume: np.ndarray | TiffStack, voxel_um: float, block: int) -> str:
+        """Reconstruct a legacy sweep hash from the same bytes used for CT statistics."""
+        digest = hashlib.sha256(_volume_header(volume.shape, voxel_um))
+        for i, expected in enumerate(self._layers):
+            layer = volume[i]
+            actual = hashlib.sha256()
+            for row in range(0, layer.shape[0], block):
+                # Both hashes must see the same bytes even if the layer is memory mapped.
+                pixels = to_uint8(layer[row:row + block]).tobytes()
+                actual.update(pixels)
+                digest.update(pixels)
+            if actual.digest() != expected.digest():
+                raise RuntimeError("redraw CT changed during verification. Retry after writes finish")
+        return digest.hexdigest()
+
+
+class _CheckedSurface(SurfaceVolume):
+    """Check the blocks used for statistics and retain the original loaded-volume check."""
+
+    def __init__(self, source: SurfaceVolume, volume: tuple[str, Path], layers: Optional[tuple[str, Path]]) -> None:
+        super().__init__(source.path, source.name, source.layers, source.kind, source.voxel_size_um, source.meta)
+        self._source = source
+        self._volume = volume
+        self._layer_hash = layers
+
+    @staticmethod
+    def _verify(actual: str, expected: tuple[str, Path]) -> None:
+        digest, path = expected
+        if actual != digest:
+            raise RuntimeError(f"{path}: redraw CT does not match the sweep. "
+                               "Use the original surface and --voxel-um")
+
+    def iter_row_blocks(self, block: int = 256) -> Iterator[tuple[int, np.ndarray]]:
+        if self.voxel_size_um is None:
+            raise RuntimeError(f"{self._volume[1]}: pass the original --voxel-um to verify the redraw surface")
+        # A mutable array can be restored after statistics consume a changed block.
+        digest = SurfaceLayersDigest(self.shape, self.voxel_size_um)
+        for row, data in self._source.iter_row_blocks(block):
+            if isinstance(self.layers, np.ndarray) and np.may_share_memory(data, self.layers):
+                data = data.copy()
+            digest.update(data)
+            yield row, data
+            del data
+        if self._layer_hash is None:
+            # Legacy receipts have only a volume hash. The CT pass has cached all numbered TIFFs.
+            self._verify(digest.checked_volume_digest(self.layers, self.voxel_size_um, block), self._volume)
+            return
+        self._verify(digest.hexdigest(), self._layer_hash)
+        if isinstance(self.layers, (np.ndarray, TiffStack)):
+            self._verify(surface_digest(self.layers, self.voxel_size_um), self._volume)
+
+
+def file_identity(path: Path) -> Optional[tuple[int, int, int, int, int]]:
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class MapSelection:
+    """Check published maps from one surface, allowing imports without a recorded fingerprint."""
+
+    def __init__(self, out: Path) -> None:
+        self._before: dict[Path, Optional[tuple[int, int, int, int, int]]] = {}
+        self._missing: set[Path] = set()
+        self.out = out
+        self._first: Optional[tuple[str, Path]] = None
+        self._layers: Optional[tuple[str, Path]] = None
+
+    def record_missing(self, path: Path) -> None:
+        """Remember skipped raw maps so a late arrival cannot leave a partial export."""
+        self._missing.add(path)
+
+    def check_unchanged(self) -> None:
+        """Recheck all selected inputs, including the ones verified before the last hash."""
+        for path in self._missing:
+            if path.is_file():
+                raise RuntimeError(f"{path}: changed during verification. Retry after writes finish")
+        for path, before in self._before.items():
+            if file_identity(path) != before:
+                raise RuntimeError(f"{path}: changed during verification. Retry after writes finish")
+
+    def for_redraw(self, surface: SurfaceVolume) -> SurfaceVolume:
+        if self._first is None or (self._layers is None and not isinstance(surface.layers, (np.ndarray, TiffStack))):
+            return surface
+        return _CheckedSurface(surface, self._first, self._layers)
+
+    def check(self, reader: str, side: str, depth: int, path: Path, *, raw: bool = False) -> None:
+        for source in (receipt_path(self.out, reader, side, depth), path):
+            self._before.setdefault(source, file_identity(source))
+        rec = require_published_map(self.out, reader, side, depth, path, raw=raw)
+        if rec is None:
+            return
+        self._first = self._match(self._first, rec.get("surface_digest"), path)
+        self._layers = self._match(self._layers, rec.get("surface_layers_digest"), path)
+
+    @staticmethod
+    def _match(first: Optional[tuple[str, Path]], digest: Optional[str], path: Path) -> Optional[tuple[str, Path]]:
+        if digest is None:
+            return first
+        if first is None:
+            return digest, path
+        if digest != first[0]:
+            raise RuntimeError(f"{path} and {first[1]} come from different surfaces. "
+                               "Use a separate output folder for each surface")
+        return first
 
 
 def write_json(path: str | os.PathLike, obj: Any) -> Path:
     path = Path(path)
-    tmp = _atomic(path)
-    tmp.write_text(json.dumps(obj, indent=1, sort_keys=False, default=_json_default) + "\n")
-    os.replace(tmp, path)
+    with atomic_path(path) as tmp:
+        tmp.write_text(json.dumps(obj, indent=1, sort_keys=False, default=_json_default) + "\n")
     return path
 
 
@@ -300,31 +549,56 @@ def write_zarr_layers(path: str | os.PathLike, layers: np.ndarray, attrs: Option
 
     This layout is read by inksweep, by villa's ``infer`` and by the PHerc. 343 scripts (which open group ``"0"``).
     """
+    import fcntl
     import numcodecs
     import shutil
     import zarr
 
     path = Path(path)
-    tmp = path.with_name(path.name + ".partial")
-    if tmp.exists():
-        shutil.rmtree(tmp)
     layers = np.ascontiguousarray(layers, dtype=np.uint8)
     n, h, w = layers.shape
     chunk = (n, min(chunks[0], h), min(chunks[1], w))
     comp = numcodecs.Blosc(cname="lz4", clevel=3, shuffle=1)
     major = int(zarr.__version__.split(".")[0])
-    if major >= 3:
-        g = zarr.open_group(str(tmp), mode="w", zarr_format=2)
-        arr = g.create_array("0", shape=layers.shape, chunks=chunk, dtype="uint8", fill_value=0,
-                             compressors=comp, chunk_key_encoding={"name": "v2", "separator": "/"})
-    else:
-        g = zarr.open_group(str(tmp), mode="w")
-        arr = g.create_dataset("0", shape=layers.shape, chunks=chunk, dtype="uint8", fill_value=0, compressor=comp,
-                               dimension_separator="/")
-    arr[:] = layers
-    if attrs:
-        g.attrs.update(json.loads(json.dumps(attrs, default=_json_default)))
-    if path.exists():
-        shutil.rmtree(path)
-    os.rename(tmp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(mkdtemp(prefix=f".{path.name}.", dir=path.parent))
+    tmp = staging / "new"
+    backup = staging / "previous"
+    preserve_staging = False
+    try:
+        if major >= 3:
+            g = zarr.open_group(str(tmp), mode="w", zarr_format=2)
+            arr = g.create_array("0", shape=layers.shape, chunks=chunk, dtype="uint8", fill_value=0,
+                                 compressors=comp, chunk_key_encoding={"name": "v2", "separator": "/"})
+        else:
+            g = zarr.open_group(str(tmp), mode="w")
+            arr = g.create_dataset("0", shape=layers.shape, chunks=chunk, dtype="uint8", fill_value=0,
+                                   compressor=comp, dimension_separator="/")
+        arr[:] = layers
+        if attrs:
+            g.attrs.update(json.loads(json.dumps(attrs, default=_json_default)))
+
+        # Lock the parent only during publication, so writers cannot interleave rename and rollback.
+        parent_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(parent_fd, fcntl.LOCK_EX)
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                raise ValueError(f"expected a Zarr directory at {path}")
+            if path.exists():
+                os.rename(path, backup)
+            try:
+                os.rename(tmp, path)
+            except BaseException as error:
+                if backup.exists():
+                    try:
+                        os.rename(backup, path)
+                    except OSError as restore_error:
+                        preserve_staging = True
+                        error.add_note(f"Could not restore the previous Zarr stack at {backup}: {restore_error}")
+                raise
+        finally:
+            os.close(parent_fd)
+    finally:
+        if not preserve_staging:
+            shutil.rmtree(staging, ignore_errors=True)
     return path

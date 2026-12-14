@@ -104,3 +104,49 @@ def test_against_installed_villa():
         ref = norm_mod.normalize_robust(p.astype(np.float32))
         ours = RobustMadGPU(p.size)(torch.from_numpy(p[None])).numpy()[0]
         assert np.array_equal(ours, ref), kind
+
+
+def test_cpu_histograms_count_bytes_without_widening_the_batch(monkeypatch):
+    from inksweep.readers.norm import _histograms
+
+    # Strided patches with a nonzero storage offset, including both extreme bins.
+    flat = torch.arange(256, dtype=torch.uint8).repeat(3, 48)[:, 1::3]
+    flat[0] = 255
+    flat[1] = 0
+    before = flat.clone()
+    bincount = torch.bincount
+
+    def count_bytes(values, *args, **kwargs):
+        assert values.dtype == torch.uint8
+        return bincount(values, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "bincount", count_bytes)
+    counts = _histograms(flat)
+    expected = np.stack([np.bincount(row, minlength=256) for row in before.numpy()])
+    assert counts.dtype == torch.int64
+    assert np.array_equal(counts.numpy(), expected)
+    assert torch.equal(flat, before)
+
+
+def test_cpu_releases_flattened_copy_after_counting(monkeypatch):
+    import weakref
+    from inksweep.readers import norm
+
+    batch = torch.arange(256, dtype=torch.uint8).repeat(4, 2, 16).transpose(0, 1)
+    normaliser = RobustMadGPU(batch[0].numel())
+    histograms, percentile = norm._histograms, normaliser._percentile
+    copies = []
+
+    def count(flat):
+        assert flat.data_ptr() != batch.data_ptr()
+        copies.append(weakref.ref(flat))
+        return histograms(flat)
+
+    def check_released(*args):
+        assert copies and copies[0]() is None
+        return percentile(*args)
+
+    monkeypatch.setattr(norm, "_histograms", count)
+    monkeypatch.setattr(normaliser, "_percentile", check_released)
+    result = normaliser(batch)
+    assert np.array_equal(result.numpy(), np.stack([villa_normalize_robust(row.numpy()) for row in batch]))

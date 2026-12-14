@@ -16,9 +16,8 @@ Two modes:
   weights, large batches, vectorised accumulation, GPU resampling, and optionally ``torch.compile`` and CUDA graphs.
 
 Tile phases (``pad_rows, pad_cols``) are virtual zero padding on the top and left of the canvas, as the PHerc. 343
-recipe's ``pad_render.py`` does physically. With a ``select`` merge each phase only runs the tiles that touch the
-pixels the merge takes from it, which halves the work and changes no output pixel (every tile covering a taken pixel
-still runs).
+recipe's ``pad_render.py`` does physically. A ``select`` merge can skip work outside each phase's selected pixels.
+Exact mode skips whole batches. Fast mode filters tiles before forming batches.
 
 Outputs per reader ``R``, orientation side ``S`` (``reading`` or ``blind``) and depth ``d`` (see docs/guide.md,
 "Inputs and outputs"):
@@ -40,7 +39,9 @@ import os
 import time
 import traceback
 from dataclasses import asdict, dataclass, field
+from numbers import Integral
 from pathlib import Path
+from queue import Empty
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 import numpy as np
@@ -54,7 +55,29 @@ from .tiling import (blend_window, centre_out, depth_tag, inside_mask_positions,
                      v8in_coverage, window_indices, window_positions)
 
 LOG = logging.getLogger("inksweep")
+MPS_GROUP_BYTES = 1 << 27     # tile group cap on Apple GPUs (unified memory), see Sweep.phase_map
 ORIENTATIONS = ("forward", "reverse")
+
+
+def tile_rate(tiles: int, seconds: float) -> Optional[float]:
+    """Map times are recorded to milliseconds and can round to zero."""
+    return tiles / seconds if seconds > 0 else None
+
+
+def format_tile_rate(rate: Optional[float]) -> str:
+    if rate is None:
+        return "-"
+    return f"{rate:.2g}" if 0 < rate < 0.01 else f"{rate:.2f}"
+
+
+def _validate_orientations(orientations: Sequence[str]) -> None:
+    if not orientations:
+        raise ValueError("a sweep requires at least one orientation")
+    for orientation in orientations:
+        if orientation not in ORIENTATIONS:
+            raise ValueError(f"orientation {orientation!r} not in {ORIENTATIONS}")
+    if len(set(orientations)) != len(orientations):
+        raise ValueError("duplicate sweep orientations would overwrite maps")
 
 
 @dataclass
@@ -79,25 +102,46 @@ class SweepConfig:
     resample_threads: int = 8
     group_bytes: int = 1 << 29                # tiles preprocessed together (bytes of float32 input), see phase_map
     max_gpu_mem_gb: Optional[float] = None    # cap of the CUDA caching allocator (GiB), see cap_gpu_memory
+    verify_output_hashes: bool = False
 
     def validate(self) -> None:
-        for o in self.orientations:
-            if o not in ORIENTATIONS:
-                raise ValueError(f"orientation {o!r} not in {ORIENTATIONS}")
+        if len(self.depths) == 0:
+            raise ValueError("a sweep requires at least one depth")
+        _validate_orientations(self.orientations)
         if self.reading not in ORIENTATIONS:
             raise ValueError("reading orientation must be forward or reverse")
         if self.mode not in ("exact", "fast"):
             raise ValueError("mode must be exact or fast")
         if self.precision not in ("reference", "fp32", "bf16", "fp16"):
             raise ValueError("precision must be reference, fp32, bf16 or fp16")
+        if self.batch is not None and self.batch < 0:
+            raise ValueError("batch must be nonnegative")
+        if len(self.phases) == 0:
+            raise ValueError("a sweep requires at least one phase")
+        for phase in self.phases:
+            if len(phase) != 2 or any(not isinstance(pad, Integral) or pad < 0 for pad in phase):
+                raise ValueError(f"phase {phase!r} must contain two nonnegative integers")
+        if self.keep_phases and len(set(map(tuple, self.phases))) != len(self.phases):
+            raise ValueError("per-phase TIFFs require distinct phase pads")
         if self.phase_merge not in ("none", "select", "mean"):
             raise ValueError("phase_merge must be none, select or mean")
         if self.phase_merge == "select" and len(self.phases) != 2:
             raise ValueError("a select merge needs exactly two phases")
         if self.phase_merge == "none" and len(self.phases) != 1:
             raise ValueError("several phases need a merge (select or mean)")
-        if self.max_gpu_mem_gb is not None and self.max_gpu_mem_gb <= 0:
-            raise ValueError("max_gpu_mem_gb must be positive")
+        _validate_gpu_memory_cap(self.max_gpu_mem_gb)
+
+    def validate_backend(self, backend: str) -> None:
+        if backend == "cuda":
+            return
+        if self.max_gpu_mem_gb is not None:
+            raise ValueError("max_gpu_mem_gb requires a CUDA device")
+        if self.cuda_graphs:
+            raise ValueError("cuda_graphs requires a CUDA device")
+
+    @property
+    def compile_enabled(self) -> bool:
+        return self.mode == "fast" and bool(self.compile)
 
     def side(self, orientation: str) -> str:
         return "reading" if orientation == self.reading else "blind"
@@ -130,7 +174,7 @@ class MapRecord:
 
 # ----------------------------------------------------------------------------------------------- profiling
 class StageTimer:
-    """Wall time per stage of a map, with a CUDA synchronisation at every stage boundary.
+    """Wall time per stage of a map, with CUDA or MPS synchronisation at stage boundaries on those devices.
 
     Stages: ``read`` (the depth window: gather or resampling, and the tiles taken from it), ``schedule`` (tile grid,
     empty and needed tiles), ``normalise`` (the reader's preprocess), ``forward`` (network and postprocess), ``blend``
@@ -152,6 +196,8 @@ class StageTimer:
     def _sync(self) -> None:
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
+        elif self.device.type == "mps":
+            torch.mps.synchronize()
 
     @contextlib.contextmanager
     def stage(self, name: str) -> Iterator[None]:
@@ -176,6 +222,11 @@ MIB = float(1 << 20)
 _CAPPED: set[int] = set()                             # CUDA devices on which this process has set a cap
 
 
+def _validate_gpu_memory_cap(gb: Optional[float]) -> None:
+    if gb is not None and (not math.isfinite(gb) or gb <= 0):
+        raise ValueError("max_gpu_mem_gb must be finite and positive")
+
+
 def cap_gpu_memory(device: torch.device, gb: Optional[float]) -> Optional[float]:
     """Cap this process's CUDA caching allocator on ``device`` at ``gb`` GiB, to emulate a smaller card.
 
@@ -186,19 +237,40 @@ def cap_gpu_memory(device: torch.device, gb: Optional[float]) -> Optional[float]
     """
     if device.type != "cuda":
         return None
+    _validate_gpu_memory_cap(gb)
     index = device.index if device.index is not None else torch.cuda.current_device()
     if gb is None:
         if index in _CAPPED:
             torch.cuda.set_per_process_memory_fraction(1.0, device)
             _CAPPED.discard(index)
         return None
-    if gb <= 0:
-        raise ValueError("max_gpu_mem_gb must be positive")
     total = float(torch.cuda.get_device_properties(device).total_memory)
     fraction = min(1.0, float(gb) * (1 << 30) / total)
     torch.cuda.set_per_process_memory_fraction(fraction, device)
     _CAPPED.add(index)
     return fraction
+
+
+def resolve_device(name: str) -> str:
+    """``auto`` -> ``cuda`` when a CUDA GPU is visible, else ``mps`` on an Apple GPU, else ``cpu``; other names as given."""
+    if name != "auto":
+        return name
+    if torch.cuda.is_available():
+        return "cuda"
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available():
+        return "mps"
+    LOG.warning("--device auto: no CUDA or Apple GPU is visible, so this runs on the CPU (slow); "
+                "pass --device cpu to choose that, or --device cuda to fail instead")
+    return "cpu"
+
+
+def empty_cache(device: torch.device) -> None:
+    """Release the caching allocator's unused blocks on a CUDA or Apple (MPS) device; a no-op on the CPU."""
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "mps":
+        torch.mps.empty_cache()
 
 
 def reset_gpu_peaks(device: torch.device) -> None:
@@ -264,19 +336,69 @@ def fast_batch(spec: ReaderSpec) -> int:
 
 
 # ----------------------------------------------------------------------------------------------- the engine
+class _CheckpointPaths(list):
+    """Carry the local file identities through worker spawn, keeping resume keys content-based."""
+
+    def __init__(self, paths: Iterable[str]) -> None:
+        super().__init__(paths)
+        self._snapshot = [(p, iox.file_identity(Path(p))) for p in self]
+
+    def check(self) -> None:
+        if len(self) != len(self._snapshot):
+            raise RuntimeError("checkpoint list changed")
+        for path, (original, identity) in zip(self, self._snapshot):
+            if path != original or identity is None or iox.file_identity(Path(path)) != identity:
+                raise RuntimeError(f"checkpoint changed during verification or loading: {original}")
+
+
 class Sweep:
     """GPU-resident sweep of one surface volume on one device."""
 
     def __init__(self, surface: iox.SurfaceVolume, out_dir: str | os.PathLike, cfg: SweepConfig,
                  device: str | torch.device = "cuda", phase_mask: Optional[np.ndarray] = None,
-                 profile: bool = False) -> None:
+                 profile: bool = False, *,
+                 checkpoint_hashes: Optional[dict[str, list[str]]] = None, _borrow_surface: bool = False) -> None:
         cfg.validate()
         if surface.voxel_size_um is None:
             raise ValueError("the surface volume's voxel size is unknown: pass --voxel-um or a surface.json")
+        try:
+            self.voxel_um = float(surface.voxel_size_um)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("surface voxel size must be finite and positive") from exc
+        if (isinstance(surface.voxel_size_um, (bool, np.bool_)) or
+                not math.isfinite(self.voxel_um) or self.voxel_um <= 0):
+            raise ValueError("surface voxel size must be finite and positive")
+        if phase_mask is not None and cfg.phase_merge != "select":
+            raise ValueError("a phase mask requires a select merge with two phases")
+        self.phase_mask = None
+        self._phase_mask_digest = None
+        if cfg.phase_merge == "select":
+            if phase_mask is None or phase_mask.shape != (surface.height, surface.width):
+                raise ValueError("a select merge needs a phase mask of the render shape")
+            if np.ma.is_masked(phase_mask):
+                raise ValueError("phase mask has masked pixels. Fill them with 0 or 1 before selecting a phase")
+            phase_mask = np.asarray(phase_mask)
+            if phase_mask.dtype.kind not in "buifc":
+                raise ValueError(f"expected a numeric phase mask, got {phase_mask.dtype}")
+            if phase_mask.dtype.kind in "fc":
+                # NaN and infinity select the second phase when cast to bool. Reuse the
+                # validation buffer for the private, contiguous mask used by the digest.
+                self.phase_mask = np.isfinite(phase_mask, order="C")
+                if not self.phase_mask.all():
+                    raise ValueError("phase mask contains non-finite values")
+                np.not_equal(phase_mask, 0, out=self.phase_mask)
+            else:
+                # A bool copy can preserve noncanonical true bytes (e.g. 255).
+                # Hash the selection, independent of its underlying byte values.
+                self.phase_mask = np.not_equal(phase_mask, 0, order="C")
+            self._phase_mask_digest = hashlib.sha256(self.phase_mask).hexdigest()
         self.cfg = cfg
+        # Keep the ordered checkpoint identities stable across writes and resumes.
+        self._checkpoint_hashes = {name: list(hashes) for name, hashes in (checkpoint_hashes or {}).items()}
         self.out = Path(out_dir)
         self.surface = surface
         self.device = torch.device(device)
+        cfg.validate_backend(self.device.type)
         if self.device.type == "cuda":
             if self.device.index is None:                     # "cuda" -> the current device, with its index
                 self.device = torch.device("cuda", torch.cuda.current_device())
@@ -286,15 +408,25 @@ class Sweep:
         self.profiler: Optional[StageTimer] = StageTimer(self.device) if profile else None
         t0 = time.time()
         self.vol_cpu = surface.read()                                   # (L, H, W) uint8, kept for exact resampling
+        # The digest, CPU tensor and exact resampler must see the same bytes even if
+        # the caller reuses its input buffer. File runners own their layers already.
+        if (not _borrow_surface and isinstance(surface.layers, (np.ndarray, torch.Tensor))
+                and np.shares_memory(self.vol_cpu, surface.layers)):
+            self.vol_cpu = self.vol_cpu.copy()
         self.vol = torch.from_numpy(self.vol_cpu).to(self.device)       # GPU-resident for the whole sweep
         self.load_seconds = time.time() - t0
         self.L, self.H, self.W = (int(v) for v in self.vol.shape)
-        self.voxel_um = float(surface.voxel_size_um)
-        if cfg.phase_merge == "select":
-            if phase_mask is None or phase_mask.shape != (self.H, self.W):
-                raise ValueError("a select merge needs a phase mask of the render shape")
-        self.phase_mask = phase_mask
-        self.occupancy = (self.vol != 0).any(0)                      # CT data in any layer (villa's occupancy scan)
+        self._surface_digest = iox.surface_digest(self.vol_cpu, self.voxel_um)
+        # The original digest is layer-major. A lazy redraw reads all layers a few rows at a time.
+        layers = iox.SurfaceLayersDigest(self.vol_cpu.shape, self.voxel_um)
+        layers.update(self.vol_cpu)
+        self._surface_layers_digest = layers.hexdigest()
+        # Reduce before converting to bool: a per-voxel comparison needs another volume on the device.
+        if self.device.type == "cpu" and self.vol.dtype == torch.uint8 and self.L:
+            # Reuse the reduced plane. Only canonical 0/1 bytes are safe to view as bool.
+            self.occupancy = self.vol.amax(0).clamp_max_(1).view(torch.bool)
+        else:
+            self.occupancy = self.vol.any(0).bool()
         self._graphs: dict[Any, Any] = {}
 
     def _stage(self, name: str) -> contextlib.AbstractContextManager:
@@ -313,17 +445,125 @@ class Sweep:
         return base / f"{depth_tag(d)}.tif"
 
     def done_path(self, spec: ReaderSpec, side: str, d: int) -> Path:
-        return self.out / "ink" / spec.name / ".done" / f"{side}_{depth_tag(d)}.json"
+        return iox.receipt_path(self.out, spec.name, side, d)
+
+    def _batch_size(self, spec: ReaderSpec) -> int:
+        batch = self.cfg.batch or (spec.reference_batch if self.cfg.mode == "exact" else fast_batch(spec))
+        # A negative range step would silently skip every tile and mark a blank map complete.
+        if batch <= 0:
+            raise ValueError(f"{spec.name}: batch size must be positive, got {batch}")
+        return batch
+
+    def _group_tiles(self, spec: ReaderSpec, batch_size: int) -> int:
+        # Apple GPUs share system memory. Always fit at least one forward batch.
+        budget = min(self.cfg.group_bytes, MPS_GROUP_BYTES) if self.device.type == "mps" else self.cfg.group_bytes
+        return max(batch_size, int(budget // max(1, spec.window_layers * spec.tile * spec.tile * 4)))
 
     def is_done(self, spec: ReaderSpec, orientation: str, d: int) -> bool:
-        p = self.done_path(spec, self.cfg.side(orientation), d)
-        if not p.is_file():
-            return False
-        rec = json.loads(p.read_text())
+        return self._completed_record(spec, orientation, d) is not None
+
+    def _completed_record(self, spec: ReaderSpec, orientation: str, d: int) -> Optional[dict]:
+        cfg = self.cfg
+        side = cfg.side(orientation)
+        p = self.done_path(spec, side, d)
+        before = {p: iox.file_identity(p)} if cfg.verify_output_hashes else {}
+        rec = iox.read_receipt(p, spec.name, side, d)
+        if rec is None:
+            return None
         if rec.get("digest") != self.cfg.digest(spec):
             raise RuntimeError(f"{p}: made with other settings (digest {rec.get('digest')} != "
                                f"{self.cfg.digest(spec)}); use a new output folder or delete the reader's maps")
-        return self.map_path(spec, self.cfg.side(orientation), d).is_file()
+        recorded_orientation = rec.get("orientation")
+        if recorded_orientation != orientation:
+            raise RuntimeError(f"{p}: made for orientation {recorded_orientation!r}, requested {orientation!r}; "
+                               "use a new output folder or delete the reader's maps")
+        if self.cfg.mode == "fast":
+            batch = self._batch_size(spec)
+            if rec.get("batch") != batch:
+                raise RuntimeError(f"{p}: made with batch {rec.get('batch')}, requested {batch}; "
+                                   "use a new output folder or delete the reader's maps")
+        recorded_plugin = rec.get("plugin_source_sha256")
+        if recorded_plugin is not None and recorded_plugin != spec._plugin_source_sha256:
+            raise RuntimeError(f"{p}: made with a different reader plugin; "
+                               "use a new output folder or delete the reader's maps")
+        recorded_device = rec.get("device")
+        if recorded_device is None:
+            return None  # a legacy marker cannot establish which backend produced the map
+        recorded_backend = recorded_device.partition(":")[0]
+        if recorded_backend != self.device.type:
+            raise RuntimeError(f"{p}: made on backend {recorded_backend!r}, requested {self.device.type!r}; "
+                               "use a new output folder or delete the reader's maps")
+        surface_digest = rec.get("surface_digest")
+        if surface_digest is None:
+            return None  # a legacy marker cannot establish which surface produced the map
+        if (surface_digest != self._surface_digest or
+                rec.get("surface_layers_digest", self._surface_layers_digest) != self._surface_layers_digest):
+            raise RuntimeError(f"{p}: made with a different surface; "
+                               "use a new output folder or delete the reader's maps")
+        if self._phase_mask_digest is not None:
+            phase_mask_digest = rec.get("phase_mask_digest")
+            if phase_mask_digest is None:
+                return None  # a legacy select marker cannot verify the mask
+            if phase_mask_digest != self._phase_mask_digest:
+                raise RuntimeError(f"{p}: made with a different phase selection mask; "
+                                   "use a new output folder or delete the reader's maps")
+        checkpoint_hashes = self._checkpoint_hashes.get(spec.name)
+        if checkpoint_hashes is not None:
+            recorded_hashes = rec.get("checkpoint_hashes")
+            if recorded_hashes is None:
+                return None  # a legacy marker cannot verify the checkpoint files
+            if recorded_hashes != checkpoint_hashes:
+                raise RuntimeError(f"{p}: made with different checkpoints; "
+                                   "use a new output folder or delete the reader's maps")
+        if spec._plugin_source_sha256 is not None and recorded_plugin is None:
+            return None  # a legacy marker cannot verify the reader plugin
+        # Grouping can change tensor strides and thus floating-point reductions in the model.
+        recorded_limit = rec.get("group_tiles")
+        if recorded_limit is None:
+            return None  # a legacy marker cannot verify the preprocessing group limit
+        limit = self._group_tiles(spec, self._batch_size(spec))
+        if type(recorded_limit) is not int or recorded_limit != limit:
+            raise RuntimeError(f"{p}: made with tile group limit {recorded_limit!r}, requested {limit}. "
+                               "Use a new output folder or restore the original group budget.")
+        # Validate inputs above even for an interrupted write. A retry must use the same inputs.
+        if rec.get("write_pending") or rec.get("pending"):
+            return None
+        # Older markers cannot tell us whether short batches were padded.
+        if rec.get("compile_enabled") is not cfg.compile_enabled:
+            return None
+        # Weight layout can change convolution rounding even with identical checkpoint values.
+        if cfg.mode == "fast" and rec.get("channels_last") is not bool(cfg.channels_last):
+            return None
+        # Pruning can change batch composition in fast mode and group strides in either mode.
+        if cfg.phase_merge == "select" and rec.get("need_masks") is not bool(cfg.need_masks):
+            return None
+        files = rec.get("files")
+        expected = {"map": self.map_path(spec, side, d)}
+        if cfg.keep_raw:
+            expected["raw"] = self.raw_path(spec, side, d)
+        if not isinstance(files, dict) or any(files.get(k) != str(path.relative_to(self.out))
+                                              for k, path in expected.items()):
+            return None
+        paths = list(expected.values())
+        if cfg.keep_phases and len(cfg.phases) > 1:
+            # A map-only repair can leave old phase TIFFs behind. Pruned phases may omit
+            # tiles outside the selected pixels.
+            phases = [self.raw_path(spec, side, d, tuple(pad)) for pad in cfg.phases]
+            if rec.get("phase_outputs") != [str(path.relative_to(self.out)) for path in phases]:
+                return None
+            if cfg.phase_merge == "select" and not cfg.need_masks and rec.get("full_phase_maps") is not True:
+                return None
+            paths.extend(phases)
+        if cfg.verify_output_hashes:
+            before.update((path, iox.file_identity(path)) for path in paths)
+        matches = all(iox.matches_receipt(self.out, path, rec, verify_hash=cfg.verify_output_hashes)
+                      for path in paths)
+        # A writer can replace an earlier TIFF or start a repair while we hash a later file.
+        # Check even on a mismatch, before deciding to overwrite the writer's work.
+        for path, identity in before.items():
+            if iox.file_identity(path) != identity:
+                raise RuntimeError(f"{path}: file changed during verification. Retry when writes have finished")
+        return rec if matches else None
 
     # ------------------------------------------------------------------ geometry
     def model_shape(self, spec: ReaderSpec, pad: tuple[int, int] = (0, 0)) -> tuple[int, int]:
@@ -345,20 +585,34 @@ class Sweep:
     def canvas(self, spec: ReaderSpec, d: int, orientation: str, pad: tuple[int, int]) -> torch.Tensor:
         """The reader's input canvas for one depth: uint8 ``[W, Hc, Wc]`` on the GPU, in model depth order."""
         if not spec.needs_resampling(self.voxel_um):
-            idx = torch.tensor(window_indices(self.L, d, spec.window_layers, orientation), device=self.device)
-            planes = self.vol.index_select(0, idx)
+            layers = window_indices(self.L, d, spec.window_layers, orientation)
+            if self.device.type in ("cpu", "mps") and any(pad) and min(pad) >= 0:
+                # Write into the padded canvas directly. A gather would keep a second full window live.
+                rows, cols = pad
+                planes = self.vol.new_zeros((len(layers), self.H + rows, self.W + cols))
+                interior = planes[:, rows:, cols:]
+                if orientation == "forward":
+                    interior.copy_(self.vol[layers[0]:layers[-1] + 1])
+                else:
+                    for plane, layer in zip(interior, layers):
+                        plane.copy_(self.vol[layer])
+                return planes
+            planes = self.vol.index_select(0, torch.tensor(layers, device=self.device))
             if pad != (0, 0):
                 planes = torch.nn.functional.pad(planes, (pad[1], 0, pad[0], 0))
             return planes
         step = spec.voxel_size_um / self.voxel_um
         pos = window_positions(self.L, d, spec.window_layers, step)
+        if orientation == "reverse":
+            # Reverse the short list of layer positions instead of copying the whole resampled canvas.
+            pos = pos[::-1].copy()
         if self.cfg.mode == "exact":
             planes_np = resample_window_cpu(self.vol_cpu, pos, self.voxel_um, spec.voxel_size_um, pad=pad,
                                             threads=self.cfg.resample_threads)
             planes = torch.from_numpy(planes_np).to(self.device)
         else:
             planes = resample_window_gpu(self.vol, pos, self.voxel_um, spec.voxel_size_um, pad=pad)
-        return planes.flip(0) if orientation == "reverse" else planes
+        return planes
 
     def need_mask(self, spec: ReaderSpec, phase_index: int, pad: tuple[int, int],
                   canvas_shape: tuple[int, int]) -> Optional[np.ndarray]:
@@ -437,12 +691,13 @@ class Sweep:
                     amp: Optional[torch.dtype]) -> Callable[[torch.Tensor], torch.Tensor]:
         """forward(x) under the reader's autocast; with CUDA graphs a captured replay for full batches."""
         def plain(x: torch.Tensor) -> torch.Tensor:
-            ctx = torch.autocast("cuda", dtype=amp) if (amp is not None and self.device.type == "cuda") \
-                else contextlib.nullcontext()
+            # The reference autocast dtype on CUDA and on Apple GPUs (MPS autocast has fp16 and bf16); the CPU runs fp32.
+            ctx = torch.autocast(self.device.type, dtype=amp) \
+                if (amp is not None and self.device.type in ("cuda", "mps")) else contextlib.nullcontext()
             with ctx:
                 return spec.forward(module, x)
 
-        if not (self.cfg.cuda_graphs and self.device.type == "cuda" and not self.cfg.compile):
+        if not (self.cfg.cuda_graphs and self.device.type == "cuda" and not self.cfg.compile_enabled):
             return plain
         state: dict[str, Any] = {}
         any_shape = self.cfg.mode == "exact"          # exact batches vary in size (the reference's composition)
@@ -503,13 +758,13 @@ class Sweep:
             n = 0
         else:
             # All origins go to the GPU once; tiles are gathered and preprocessed in groups of whole batches (the
-            # preprocessing is per tile, so grouping changes no value) and the forward passes then run batch by batch
+            # group size can affect tensor strides). Forward passes then run batch by batch
             # in the reference's composition, with no host synchronisation inside a group.
             sizes = [len(b) for b in batches]
             bounds = np.cumsum([0] + sizes)
             n = int(bounds[-1])
             origins = torch.from_numpy(np.concatenate(batches)).to(self.device)
-            group_tiles = max(batch_size, int(self.cfg.group_bytes // max(1, spec.window_layers * p * p * 4)))
+            group_tiles = self._group_tiles(spec, batch_size)
             bi = 0
             while bi < len(batches):
                 bj, count = bi, 0
@@ -526,12 +781,13 @@ class Sweep:
                     x_g = (spec.preprocess(tiles_g) if spec.batched
                            else torch.stack([spec.preprocess(t) for t in tiles_g]))
                     support_g = tiles_g.any(1) if spec.zero_empty_columns else None
+                del tiles_g
                 for b in range(bi, bj):
                     a0, a1 = int(bounds[b]) - g0, int(bounds[b + 1]) - g0
                     k = a1 - a0
                     with stage("forward"):
                         x = x_g[a0:a1]
-                        if self.cfg.compile and k < batch_size:              # fixed shapes for the compiled graph
+                        if self.cfg.compile_enabled and k < batch_size:  # fixed shapes for the compiled graph
                             x = torch.cat([x, x.new_zeros((batch_size - k,) + tuple(x.shape[1:]))])
                         prob = as_probability_batch(spec.postprocess(forward(x)), p)[:k]
                     with stage("blend"):
@@ -546,14 +802,22 @@ class Sweep:
                             lin = (rows_g[a0:a1] * wb + cols_g[a0:a1]).reshape(-1)   # linear pixel indices
                             num.view(-1).index_add_(0, lin, contrib.reshape(-1))
                             den.view(-1).index_add_(0, lin, wden.expand(k, p, p).reshape(-1))
+                            del lin
+                    del x, prob, contrib
+                # Release the group before allocating the next one or blending the final map.
+                del x_g, support_g
                 bi = bj
         with stage("blend"):
+            # Both accumulators are private to this phase. Reuse them instead of allocating more full maps.
             if spec.stitch == "clamp":
-                m = num / torch.clamp(den, min=spec.min_weight)
+                num.div_(den.clamp_min_(spec.min_weight))
             else:
-                m = torch.where(den > spec.min_weight, num / torch.where(den > 0, den, torch.ones_like(den)),
-                                torch.zeros_like(num))
-            m = torch.clamp(torch.nan_to_num(m[:hc, :wc]), 0.0, 1.0)
+                valid = den > spec.min_weight
+                den.masked_fill_(den <= 0, 1.0)
+                num.div_(den).masked_fill_(~valid, 0.0)
+            m = num.nan_to_num_().clamp_(0.0, 1.0)
+            if (hb, wb) != (hc, wc):  # don't retain a full tile for a small canvas
+                m = m[:hc, :wc].clone()
         plain = self.model_shape(spec)
         scale = xy_scale(self.voxel_um, spec.voxel_size_um) if spec.needs_resampling(self.voxel_um) else 1.0
         dr, dc = crop_offsets((hc, wc), plain, pad, scale) if pad != (0, 0) else (0, 0)
@@ -583,6 +847,11 @@ class Sweep:
         if len(maps) == 1:
             return maps[0]
         if self.cfg.phase_merge == "mean":
+            # Average two probability maps in one output buffer, without stacking two more full planes.
+            if len(maps) == 2:
+                a, b = maps
+                if a.device.type in ("cpu", "mps") and a.dtype == b.dtype == torch.float32 and a.shape == b.shape:
+                    return (a + b).mul_(0.5)
             return torch.stack(maps).mean(0)
         take_second = torch.from_numpy(mask_to_grid(self.phase_mask, tuple(maps[0].shape))).to(maps[0].device)
         return torch.where(take_second, maps[1], maps[0])
@@ -595,8 +864,25 @@ class Sweep:
             self.profiler.reset()
         t0 = time.time()
         amp = autocast_dtype(spec, module, cfg)
-        bs = cfg.batch or (spec.reference_batch if cfg.mode == "exact" else fast_batch(spec))
+        bs = self._batch_size(spec)
         forward = self._forward_fn(spec, module, bs, amp)
+        provenance = dict(reader=spec.name, side=side, depth=int(d),
+                          digest=cfg.digest(spec), orientation=orientation, batch=bs, amp=str(amp),
+                          group_tiles=self._group_tiles(spec, bs), compile_enabled=cfg.compile_enabled,
+                          device=str(self.device), surface_digest=self._surface_digest,
+                          surface_layers_digest=self._surface_layers_digest,
+                          phase_mask_digest=self._phase_mask_digest,
+                          checkpoint_hashes=self._checkpoint_hashes.get(spec.name))
+        if cfg.mode == "fast":
+            provenance["channels_last"] = bool(cfg.channels_last)
+        if cfg.phase_merge == "select":
+            provenance["need_masks"] = bool(cfg.need_masks)
+        if spec._plugin_source_sha256 is not None:
+            provenance["plugin_source_sha256"] = spec._plugin_source_sha256
+        marker_path = self.done_path(spec, side, d)
+        # An interrupted repair must not leave the previous receipt certifying a mix of old and new files.
+        iox.write_json(marker_path, provenance | {"write_pending": True})
+        phase_outputs = []
         maps, tiles, phase_recs = [], 0, []
         for i, pad in enumerate(cfg.phases):
             tp = time.time()
@@ -606,7 +892,8 @@ class Sweep:
             phase_recs.append(dict(pad=list(pad), tiles=n, seconds=round(time.time() - tp, 3)))
             if cfg.keep_phases and len(cfg.phases) > 1:
                 with self._stage("storage"):
-                    iox.write_tif(self.raw_path(spec, side, d, tuple(pad)), m.cpu().numpy())
+                    path = iox.write_tif(self.raw_path(spec, side, d, tuple(pad)), m.cpu().numpy())
+                    phase_outputs.append(str(path.relative_to(self.out)))
         with self._stage("blend"):
             merged_gpu = self.merge(spec, maps)
         with self._stage("storage"):
@@ -620,12 +907,28 @@ class Sweep:
         peak_allocated, peak_reserved = gpu_peaks(self.device)
         rec = MapRecord(reader=spec.name, orientation=orientation, side=side, depth=int(d),
                         seconds=round(time.time() - t0, 3), tiles=tiles, shape_model=tuple(merged.shape),
-                        files=files, phases=phase_recs, digest=cfg.digest(spec),
+                        files=files, phases=phase_recs, digest=provenance["digest"],
                         gpu_peak_allocated_mb=peak_allocated, gpu_peak_reserved_mb=peak_reserved,
                         profile=self.profiler.snapshot() if self.profiler is not None else None)
-        iox.write_json(self.done_path(spec, side, d), asdict(rec) | dict(batch=bs, amp=str(amp),
-                                                                       device=str(self.device)))
+        marker = asdict(rec) | provenance
+        marker["file_sizes"] = {name: (self.out / name).stat().st_size for name in (*files.values(), *phase_outputs)}
+        if cfg.verify_output_hashes:
+            marker["output_sha256"] = {name: iox.sha256_file(self.out / name) for name in marker["file_sizes"]}
+        if phase_outputs:
+            marker["phase_outputs"] = phase_outputs
+            if cfg.phase_merge == "select" and not cfg.need_masks:
+                marker["full_phase_maps"] = True
+        iox.write_json(marker_path, marker)
         return rec
+
+    def load_module(self, spec: ReaderSpec, paths: Any) -> torch.nn.Module:
+        if isinstance(paths, _CheckpointPaths):
+            paths.check()
+            module = spec.load(list(paths), self.device)
+            paths.check()
+        else:
+            module = spec.load(paths, self.device)
+        return self.prepare_module(spec, module)
 
     def prepare_module(self, spec: ReaderSpec, module: torch.nn.Module) -> torch.nn.Module:
         """Fast-mode module transforms (channels-last weights, torch.compile)."""
@@ -637,7 +940,7 @@ class Sweep:
                     prm.data = prm.data.contiguous(memory_format=torch.channels_last)
                 elif prm.ndim == 5:
                     prm.data = prm.data.contiguous(memory_format=torch.channels_last_3d)
-        if self.cfg.compile:
+        if self.cfg.compile_enabled:
             mode = "reduce-overhead" if self.cfg.cuda_graphs else "max-autotune-no-cudagraphs"
             module = torch.compile(module, mode=mode, dynamic=False)
         return module
@@ -645,33 +948,45 @@ class Sweep:
     def run_reader(self, spec: ReaderSpec, checkpoint_paths: Any,
                    depths: Optional[Sequence[int]] = None,
                    orientations: Optional[Sequence[str]] = None,
-                   module: Optional[torch.nn.Module] = None) -> list[MapRecord]:
-        """Every (orientation, depth) map of one reader that is not done yet."""
-        depths = centre_out(depths if depths is not None else self.cfg.depths)
-        orientations = list(orientations or self.cfg.orientations)
-        todo = [(o, d) for o in orientations for d in depths
-                if self.depth_ok(spec, d) and not self.is_done(spec, o, d)]
+                   module: Optional[torch.nn.Module] = None, *,
+                   on_map: Optional[Callable[[MapRecord], None]] = None,
+                   on_resume: Optional[Callable[[dict], None]] = None) -> list[MapRecord]:
+        """Run pending maps, with separate callbacks for computed maps and reused markers."""
+        depths = centre_out(self.cfg.depths if depths is None else depths)
+        if not depths:
+            raise ValueError("a sweep requires at least one depth")
+        orientations = list(self.cfg.orientations if orientations is None else orientations)
+        _validate_orientations(orientations)
+        todo = []
         records: list[MapRecord] = []
         for o in orientations:
             for d in depths:
                 if not self.depth_ok(spec, d):
                     records.append(MapRecord(spec.name, o, self.cfg.side(o), d, 0.0, 0, (0, 0),
                                              skipped="window outside the stack"))
+                    continue
+                completed = self._completed_record(spec, o, d)
+                if completed is None:
+                    todo.append((o, d))
+                elif on_resume is not None:
+                    on_resume(completed | {"resumed": True})
         if not todo:
             return records
-        if self.device.type == "cuda" and self._last_reader != spec.name:
-            torch.cuda.empty_cache()                         # release the previous reader's cached blocks, so that
+        if self._last_reader != spec.name:
+            empty_cache(self.device)                         # release the previous reader's cached blocks, so that
         self._last_reader = spec.name                        # each reader's memory peaks start from its own needs
         t0 = time.time()
         if module is None:                                   # a module passed in is already prepared
-            module = self.prepare_module(spec, spec.load(checkpoint_paths, self.device))
+            module = self.load_module(spec, checkpoint_paths)
         LOG.info("%s: loaded in %.1fs; %d maps to do", spec.name, time.time() - t0, len(todo))
         with numerics(spec, self.cfg):
             for o, d in todo:
                 rec = self.run_map(spec, module, d, o)
-                LOG.info("%s %s %s: %d tiles in %.1fs (%.0f tiles/s)", spec.name, rec.side, depth_tag(d),
-                         rec.tiles, rec.seconds, rec.tiles / max(rec.seconds, 1e-9))
+                LOG.info("%s %s %s: %d tiles in %.1fs (%s tiles/s)", spec.name, rec.side, depth_tag(d),
+                         rec.tiles, rec.seconds, format_tile_rate(tile_rate(rec.tiles, rec.seconds)))
                 records.append(rec)
+                if on_map is not None:
+                    on_map(rec)
         self._graphs.clear()
         return records
 
@@ -691,61 +1006,130 @@ def plan_jobs(specs: Sequence[ReaderSpec], cfg: SweepConfig) -> list[Job]:
 
 
 def _worker(rank: int, device: str, surface_args: dict, out_dir: str, cfg: SweepConfig, specs_factory: Callable,
-            checkpoints: dict, jobs: "Any", results: "Any", phase_mask: Optional[np.ndarray]) -> None:
+            checkpoints: dict, jobs: "Any", results: "Any", phase_mask: Optional[np.ndarray],
+            checkpoint_hashes: Optional[dict[str, list[str]]] = None, *, report_surface: bool = False) -> None:
     """One GPU: pull jobs, keep the current reader loaded, push records (or errors)."""
     logging.basicConfig(level=logging.INFO, format=f"[gpu{rank}] %(asctime)s %(message)s")
     try:
         specs = {s.name: s for s in specs_factory()}
         surface = iox.open_surface(**surface_args)
-        sweep = Sweep(surface, out_dir, cfg, device=device, phase_mask=phase_mask)
+        sweep = Sweep(surface, out_dir, cfg, device=device, phase_mask=phase_mask,
+                      checkpoint_hashes=checkpoint_hashes, _borrow_surface=True)
+        if report_surface:
+            results.put(("surface", (rank, sweep._surface_digest, sweep.vol_cpu.shape, sweep.voxel_um)))
         current, module = None, None
         while True:
             job = jobs.get()
             if job is None:                                   # one sentinel per worker ends the queue
                 break
             spec = specs[job.reader]
-            if current != spec.name:
-                module = None
-                torch.cuda.empty_cache()
-                module = sweep.prepare_module(spec, spec.load(checkpoints[spec.name], sweep.device))
-                current = spec.name
+            if sweep.depth_ok(spec, job.depth):
+                completed = sweep._completed_record(spec, job.orientation, job.depth)
+                if completed is not None:
+                    results.put(("ok", completed | {"resumed": True}))
+                    continue
+                if current != spec.name:
+                    module = None
+                    empty_cache(sweep.device)
+                    module = sweep.load_module(spec, checkpoints[spec.name])
+                    current = spec.name
             recs = sweep.run_reader(spec, checkpoints[spec.name], depths=[job.depth], orientations=[job.orientation],
                                     module=module)
             for r in recs:
                 results.put(("ok", asdict(r)))
         results.put(("done", rank))
     except Exception:
-        results.put(("error", f"gpu{rank}: {traceback.format_exc()}"))
+        results.put(("error", (rank, traceback.format_exc())))
 
 
 def run_parallel(specs_factory: Callable[[], Sequence[ReaderSpec]], surface_args: dict, out_dir: str,
                  cfg: SweepConfig, checkpoints: dict, devices: Sequence[str],
-                 phase_mask: Optional[np.ndarray] = None) -> list[dict]:
+                 phase_mask: Optional[np.ndarray] = None, *,
+                 checkpoint_hashes: Optional[dict[str, list[str]]] = None,
+                 parent_surface: Optional[iox.SurfaceVolume] = None) -> list[dict]:
     """Run the sweep over several GPUs (one process each, a shared job queue). Returns the map records."""
     import multiprocessing as mp
 
+    planned = plan_jobs(list(specs_factory()), cfg)
+    # A multi-page TIFF is already in memory and may be used for the ensemble.
+    # Never materialize a lazy stack or Zarr array just to check the parent.
+    parent_digest = None
+    if (parent_surface is not None and parent_surface.voxel_size_um is not None
+            and isinstance(parent_surface.layers, np.ndarray)):
+        parent_digest = iox.surface_digest(parent_surface.layers, parent_surface.voxel_size_um)
     ctx = mp.get_context("spawn")
     jobs, results = ctx.Queue(), ctx.Queue()
-    for job in plan_jobs(list(specs_factory()), cfg):
-        jobs.put(job)
-    for _ in devices:
-        jobs.put(None)
+    surfaces = {}
     procs = [ctx.Process(target=_worker, args=(i, dev, surface_args, out_dir, cfg, specs_factory, checkpoints, jobs,
-                                               results, phase_mask)) for i, dev in enumerate(devices)]
-    for p in procs:
-        p.start()
-    records, finished, errors = [], 0, []
-    while finished < len(procs):
-        kind, payload = results.get()
-        if kind == "ok":
-            records.append(payload)
-        elif kind == "done":
-            finished += 1
-        else:
-            errors.append(payload)
-            finished += 1
-    for p in procs:
-        p.join()
+                                               results, phase_mask, checkpoint_hashes),
+                         kwargs={"report_surface": True}) for i, dev in enumerate(devices)]
+    started = []
+    records, errors = [], []
+    pending = set(range(len(procs)))
+    try:
+        for process in procs:
+            process.start()
+            started.append(process)
+        while pending:
+            try:
+                kind, payload = results.get(timeout=1)
+            except Empty:
+                exited = [(rank, procs[rank].exitcode) for rank in sorted(pending)]
+                missing = [(rank, code) for rank, code in exited if code is not None]
+                if not missing:
+                    continue
+                # A worker may have flushed its terminal message between the timeout
+                # and the exit-code check. Check the queue again after observing exit.
+                try:
+                    kind, payload = results.get_nowait()
+                except Empty:
+                    errors.extend(f"gpu{rank} exited with code {code} without reporting completion"
+                                  for rank, code in missing)
+                    raise RuntimeError("worker failure:\n" + "\n".join(errors)) from None
+            if kind == "surface":
+                rank, digest, shape, voxel_um = payload
+                surfaces[rank] = digest
+                if parent_surface is not None and (
+                    shape != parent_surface.shape or voxel_um != parent_surface.voxel_size_um
+                    or (parent_digest is not None and digest != parent_digest)
+                ):
+                    errors.append(f"gpu{rank} loaded a different surface from the parent")
+            elif kind == "ok":
+                records.append(payload)
+            elif kind == "done":
+                pending.remove(payload)
+            else:
+                rank, detail = payload
+                errors.append(f"gpu{rank}: {detail}")
+                pending.remove(rank)
+            # Workers open the input independently. Compare their resume fingerprints before
+            # releasing any jobs. On startup failure, unblock waiting peers with sentinels only.
+            if planned is not None and (errors or len(surfaces) == len(procs)):
+                if len(set(surfaces.values())) > 1:
+                    errors.append("workers loaded different surface volumes")
+                if not errors:
+                    for job in planned:
+                        jobs.put(job)
+                for _ in procs:
+                    jobs.put(None)
+                planned = None
+        for rank, process in enumerate(procs):
+            process.join()
+            if process.exitcode:
+                errors.append(f"gpu{rank} exited with code {process.exitcode}")
+    except BaseException:
+        for process in started:
+            if process.is_alive():
+                process.kill()
+        for process in started:
+            process.join()
+        raise
+    finally:
+        # Aborted workers can leave queued jobs unread. Don't wait for the
+        # parent's feeder thread to flush them at interpreter shutdown.
+        jobs.cancel_join_thread()
+        jobs.close()
+        results.close()
     if errors:
         raise RuntimeError("worker failure:\n" + "\n".join(errors))
     return records

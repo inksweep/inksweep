@@ -83,15 +83,17 @@ def add_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--batch", type=int)
     p.add_argument("--compile", action="store_true", help="fast mode: torch.compile the readers")
     p.add_argument("--cuda-graphs", action="store_true",
-                   help="CUDA graphs for the forward passes (exact mode: replays the same kernels as eager execution)")
+                   help="CUDA only: graphs for the forward passes (exact mode: replays the same kernels as eager execution)")
     p.add_argument("--no-channels-last", action="store_true")
     p.add_argument("--no-reference-storage", action="store_true",
                    help="do not emulate the reference's 8-bit storage in the contract maps")
     p.add_argument("--no-raw", action="store_true", help="do not keep the raw (uncalibrated) maps")
+    p.add_argument("--verify-output-hashes", action="store_true",
+                   help="record and check SHA-256 for requested TIFFs, rebuilding maps without matching hashes")
     p.add_argument("--keep-phases", action="store_true", help="keep the per-phase raw maps")
     p.add_argument("--no-need-masks", action="store_true", help="select merge: run every tile in both phases")
     p.add_argument("--gpus", default=None, help="comma list of CUDA device indices (one process each)")
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device", default="auto", help="auto (CUDA, else Apple MPS, else CPU), cuda, cuda:N, mps or cpu")
     p.add_argument("--max-gpu-mem-gb", type=float, default=None,
                    help="cap PyTorch's CUDA allocator at this many GiB per GPU (a test aid to emulate a smaller card)")
     p.add_argument("--ckpt-dir", default="checkpoints")
@@ -159,7 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--out", required=True)
     b.add_argument("--readers", default="dnative,hecate,ink9_s42,ink9_s43")
     b.add_argument("--depths", default="0")
-    b.add_argument("--configs", default="exact,fast", help="comma list of exact | fast | fast-compile | fast-graphs")
+    b.add_argument("--configs", default="exact,fast",
+                   help=f"comma list of {', '.join(BENCH_CONFIGS)} (fast-graphs requires CUDA)")
     b.add_argument("--rows")
     b.add_argument("--cols")
     b.add_argument("--orientations", default="reverse")
@@ -167,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--reference-tsv")
     b.add_argument("--ckpt-dir", default="checkpoints")
     b.add_argument("--no-download", action="store_true")
-    b.add_argument("--device", default="cuda")
+    b.add_argument("--device", default="auto", help="auto (CUDA, else Apple MPS, else CPU), cuda, cuda:N, mps or cpu")
     b.add_argument("--voxel-um", type=float)
     b.add_argument("--batch", type=int)
     b.add_argument("--max-gpu-mem-gb", type=float, default=None,
@@ -175,7 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "recorded per reader)")
     b.add_argument("--profile", action="store_true",
                    help="split each map's time into read, schedule, normalise, forward, blend and storage "
-                        "(CUDA-synchronised timers; slower, so off by default)")
+                        "(synchronises CUDA and MPS work; off by default)")
     f = sub.add_parser("fetch", help="download and verify checkpoints")
     f.add_argument("--readers", default="dnative,hecate,ink9_s42,ink9_s43")
     f.add_argument("--ckpt-dir", default="checkpoints")
@@ -203,7 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--copy", action="store_true", help="copy the chunk files instead of hard-linking them")
     ex.add_argument("--keep-attrs", action="store_true",
                     help="keep the volume's .zattrs as is (it then lists levels the copy does not have)")
-    dr = sub.add_parser("doctor", help="check Python, torch and CUDA, OpenCV, the vesuvius package, checkpoints, disk")
+    dr = sub.add_parser("doctor", help="check Python, torch and the GPU backend, OpenCV, the vesuvius package, checkpoints, disk")
     dr.add_argument("--ckpt-dir", default="checkpoints", help="checkpoint folder to verify (as for run and fetch)")
     dr.add_argument("--readers", default="dnative,hecate,ink9_s42,ink9_s43",
                     help="readers whose checkpoints to verify (default: the pherc0343 recipe)")
@@ -224,26 +227,36 @@ def _ensemble_cfg(a: argparse.Namespace, readers: Sequence[str], defaults: dict)
                 area=tuple(int(v) for v in a.area.split(",")) if a.area else None, grey=not a.no_grey)
 
 
+def _require_cuda(option: str, devices: Sequence[str]) -> None:
+    if any(device.split(":", 1)[0] != "cuda" for device in devices):
+        raise SystemExit(f"{option} requires a CUDA device")
+
+
 def cmd_run(a: argparse.Namespace) -> int:
     from .runner import run
-    from .sweep import SweepConfig
+    from .sweep import SweepConfig, resolve_device
 
     d = RECIPE_DEFAULTS.get(a.recipe or "", {})
     readers = _csv(a.readers or d.get("readers"))
     if not readers:
         raise SystemExit("give --readers or --recipe")
-    a.depths = a.depths or d.get("depths") or "0"
+    if a.depths is None:
+        a.depths = d.get("depths", "0")
     phases = tuple(tuple(int(v) for v in p.split(",")) for p in a.phase) or ((0, 0),)
     merge = a.phase_merge or ("none" if len(phases) == 1 else ("select" if a.phase_mask else "mean"))
-    cfg = SweepConfig(depths=parse_depths(a.depths), orientations=_orientations(a.orientations or
-                                                                                d.get("orientations", "reading"),
-                                                                                a.reading),
+    orientation_arg = d.get("orientations", "reading") if a.orientations is None else a.orientations
+    cfg = SweepConfig(depths=parse_depths(a.depths), orientations=_orientations(orientation_arg, a.reading),
                       reading=a.reading, phases=phases, phase_merge=merge, mode=a.mode, precision=a.precision,
                       batch=a.batch, compile=a.compile, cuda_graphs=a.cuda_graphs,
                       channels_last=not a.no_channels_last, reference_storage=not a.no_reference_storage,
                       keep_raw=not a.no_raw, keep_phases=a.keep_phases, need_masks=not a.no_need_masks,
-                      resample_threads=a.resample_threads, max_gpu_mem_gb=a.max_gpu_mem_gb)
-    devices = [f"cuda:{g}" for g in _csv(a.gpus)] if a.gpus else [a.device]
+                      resample_threads=a.resample_threads, max_gpu_mem_gb=a.max_gpu_mem_gb,
+                      verify_output_hashes=a.verify_output_hashes)
+    devices = [f"cuda:{g}" for g in _csv(a.gpus)] if a.gpus is not None else [resolve_device(a.device)]
+    if a.max_gpu_mem_gb is not None:
+        _require_cuda("--max-gpu-mem-gb", devices)
+    if a.cuda_graphs:
+        _require_cuda("--cuda-graphs", devices)
     overrides: dict = {}
     for k, v in _pairs(a.tile).items():
         overrides.setdefault(k, {}).update(tile=int(v[0]), stride=int(v[0]) // 2)
@@ -325,23 +338,52 @@ BENCH_CONFIGS = {"exact": dict(mode="exact"), "fast": dict(mode="fast"),
 
 def cmd_bench(a: argparse.Namespace) -> int:
     from .bench import bench, markdown
+    from .sweep import resolve_device
     from . import io as iox
 
+    readers = [name.strip() for name in _csv(a.readers) if name.strip()]
+    if not readers:
+        raise SystemExit("--readers requires at least one reader")
+
+    names = _csv(a.configs)
+    if not names:
+        raise SystemExit("--configs requires at least one benchmark configuration")
     configs = []
-    for c in _csv(a.configs):
+    for c in names:
+        if c not in BENCH_CONFIGS:
+            raise SystemExit(f"unknown benchmark configuration {c!r}. Choose from {', '.join(BENCH_CONFIGS)}")
         conf = dict(BENCH_CONFIGS[c], label=c)
         if a.batch:
             conf["batch"] = a.batch
         configs.append(conf)
-    phases = tuple(tuple(int(v) for v in p.split(",")) for p in a.phase) or ((0, 0),)
-    report = bench(a.surface, _csv(a.readers), parse_depths(a.depths), configs, a.out, ckpt_dir=a.ckpt_dir,
-                   download=not a.no_download, device=a.device, rows=_range(a.rows), cols=_range(a.cols),
+    try:
+        phases = tuple(tuple(int(v) for v in p.split(",")) for p in a.phase) or ((0, 0),)
+    except ValueError as exc:
+        raise SystemExit("--phase requires two nonnegative integers: PAD_ROWS,PAD_COLS") from exc
+    device = resolve_device(a.device)
+    if a.max_gpu_mem_gb is not None:
+        _require_cuda("--max-gpu-mem-gb", [device])
+    if any(conf.get("cuda_graphs") for conf in configs):
+        _require_cuda("fast-graphs", [device])
+    output = Path(a.out)
+    report_json = output / "bench.json"
+    report_markdown = output / "bench.md"
+    for report_path in (report_json, report_markdown):
+        # Atomic publication replaces a symlink itself, even if it points to a directory.
+        if not report_path.is_symlink() and report_path.is_dir():
+            raise SystemExit(f"benchmark report destination is a directory: {report_path}")
+    report = bench(a.surface, readers, parse_depths(a.depths), configs, a.out, ckpt_dir=a.ckpt_dir,
+                   download=not a.no_download, device=device, rows=_range(a.rows), cols=_range(a.cols),
                    voxel_um=a.voxel_um, orientations=_csv(a.orientations), phases=phases,
-                   reference_tsv=a.reference_tsv, max_gpu_mem_gb=a.max_gpu_mem_gb, profile=a.profile)
-    iox.write_json(Path(a.out) / "bench.json", report)
+                   reference_tsv=a.reference_tsv, max_gpu_mem_gb=a.max_gpu_mem_gb, profile=a.profile,
+                   report_paths=(report_json, report_markdown))
+    iox.write_json(report_json, report)
     md = markdown(report)
-    (Path(a.out) / "bench.md").write_text(md + "\n")
+    iox.write_bytes(report_markdown, (md + "\n").encode("utf-8"))
     print(md)
+    if not any(reader["maps"] for entry in report["configs"] for reader in entry["readers"].values()):
+        print("Benchmark recorded no maps. See bench.json and bench.md for details.", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -40,6 +40,21 @@ READER = ReaderSpec(
 inksweep run SURFACE --out OUT --plugin myreader.py --readers myreader --checkpoint myreader=/path/weights.pth
 ```
 
+For a Python source file or a dotted module loaded from source by InkSweep, each map receipt records a
+SHA-256 fingerprint of the entry file. Use a new output directory after editing the file. On resume,
+InkSweep rebuilds older maps that lack the fingerprint once. Python caches dotted imports within a process,
+so restart the process to pick up edits. Already imported modules, custom loaders and bytecode-only plugins
+may have no source fingerprint.
+
+For a parallel run, each worker checks the selected readers against the fingerprints recorded when the
+run started. If a fingerprint changes, appears or disappears, the worker stops before reading or writing maps.
+Keep plugin sources and resume keys consistent across workers. If neither process has a fingerprint,
+InkSweep cannot detect changes.
+
+If an imported helper or external setting affects the result, the plugin can also define a non-empty string
+such as `READER_RESUME_KEY = helper.__version__`. InkSweep includes this key in the fingerprint. Choose a key
+that changes with the loaded dependencies, or use a new output directory when they change.
+
 The engine owns the depth window (`s = L//2 + d − W//2`, model depth order applied), the tile grid, padding, blending,
 resampling and writing; `forward` runs under the mode's precision context, `postprocess` outside it. Optional fields
 (`batched`, `blend`, `grid`, `stitch`, `min_weight`, `zero_empty_columns`, `resample_tolerance`, `calibration`,

@@ -6,13 +6,18 @@ object ids published by Hugging Face (or the release notes for GitHub assets), s
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
+import re
 import time
 import urllib.request
+from contextlib import ExitStack
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Iterable, Optional
+from urllib.error import HTTPError
 
 from .. import __version__
 
@@ -147,30 +152,158 @@ def local_path(key: str, cache_dir: str | os.PathLike) -> Path:
     return Path(cache_dir) / REGISTRY[key].filename
 
 
-def _download(url: str, dest: Path, retries: int = 5, timeout: float = 60.0) -> None:
-    """Resumable HTTPS GET into ``dest.part``, then rename. Anonymous; nothing is uploaded."""
-    part = dest.with_name(dest.name + ".part")
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def _download(
+    url: str, part: Path, retries: int = 5, timeout: float = 60.0, *,
+    expected_size: int | None = None, expected_sha256: str | None = None,
+) -> str | None:
+    """Download into the partial file and return the actual digest on a mismatch."""
+    # fetch holds the checkpoint lock, so a sidecar here is from an earlier interrupted attempt.
+    replacement_path = part.with_name(part.name + ".replacement")
+    replacement_path.unlink(missing_ok=True)
     last: Optional[Exception] = None
+    restart = False
+    advertised_size = None
+    inherited_prefix = part.is_file() and part.stat().st_size > 0
     for attempt in range(1, retries + 1):
         try:
-            have = part.stat().st_size if part.exists() else 0
+            saved_size = part.stat().st_size if part.exists() else 0
+            have = saved_size
+            # A partial at or beyond EOF must be replaced by a full response.
+            if restart or (expected_size is not None and have >= expected_size):
+                have = 0
             req = urllib.request.Request(url, headers={"User-Agent": f"inksweep/{__version__}"})
             if have:
                 req.add_header("Range", f"bytes={have}-")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                total_size = expected_size
+                content_length = resp.headers.get("Content-Length", "")
+                response_length = int(content_length) if content_length.isdecimal() else None
+                if resp.status == 200 and total_size is None:
+                    total_size = response_length
+                response_limit = total_size if resp.status == 200 else None
+                limit_description = f"checkpoint size {total_size}"
+                if resp.status == 206:
+                    content_range = resp.headers.get("Content-Range", "")
+                    byte_range = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)", content_range, re.IGNORECASE)
+                    invalid_range = f"invalid Content-Range for checkpoint offset {have}: {content_range!r}"
+                    if byte_range is None or int(byte_range[1]) != have:
+                        raise OSError(invalid_range)
+                    end = int(byte_range[2])
+                    complete_size = int(byte_range[3]) if byte_range[3] != "*" else None
+                    if end < have or (complete_size is not None and complete_size <= end):
+                        raise OSError(invalid_range)
+                    if expected_size is not None and (
+                        end >= expected_size or (complete_size is not None and complete_size != expected_size)
+                    ):
+                        raise OSError(f"{invalid_range}; expected checkpoint size {expected_size}")
+                    if have and advertised_size is not None and (
+                        end >= advertised_size or (complete_size is not None and complete_size != advertised_size)
+                    ):
+                        restart = True
+                        raise OSError(f"{invalid_range}; previously advertised size {advertised_size}")
+                    range_length = end - have + 1
+                    if response_length is not None and response_length != range_length:
+                        raise OSError(f"Content-Length disagrees with Content-Range: {content_range!r}")
+                    response_length = range_length
+                    response_limit = range_length
+                    limit_description = f"Content-Range: {content_range!r}"
+                    if total_size is None:
+                        total_size = complete_size if complete_size is not None or not have else advertised_size
+                elif response_limit is not None and response_length is not None and response_length > response_limit:
+                    raise OSError(f"Content-Length exceeds {limit_description}")
                 mode = "ab" if have and resp.status == 206 else "wb"
-                with open(part, mode) as f:
+                response_start = have if mode == "ab" else 0
+                with ExitStack() as files:
+                    f = None
+                    replacement = None
+                    received = 0
                     while True:
-                        chunk = resp.read(1 << 22)
-                        if not chunk:
+                        read_size = 1 << 22
+                        if response_limit is not None:
+                            read_size = min(read_size, response_limit - received + 1)
+                        read_error = None
+                        try:
+                            # Save available bytes before the next socket read can time out.
+                            chunk = resp.read1(read_size)
+                        except IncompleteRead as exc:
+                            # The chunk decoder can return bytes already read with the error.
+                            chunk = exc.partial
+                            read_error = exc
+                        except OSError as exc:
+                            chunk = b""
+                            read_error = exc
+                        received += len(chunk)
+                        if response_limit is not None and received > response_limit:
+                            if f is not None and replacement is None:
+                                f.truncate(response_start)
+                            raise OSError(f"HTTP response exceeds {limit_description}")
+                        if f is None:
+                            if not chunk:
+                                # Keep the previous partial if a replacement never starts.
+                                if read_error is not None:
+                                    raise read_error
+                                if response_length or total_size:
+                                    break
+                                if saved_size and expected_sha256 not in (None, hashlib.sha256().hexdigest()):
+                                    raise OSError("empty replacement response for a nonempty checkpoint")
+                            if mode == "wb" and saved_size and response_limit is not None:
+                                # Keep the previous prefix until the replacement passes its byte bound.
+                                replacement = replacement_path
+                                files.callback(replacement.unlink, missing_ok=True)
+                            f = files.enter_context(open(replacement or part, mode))
+                            if replacement is None:
+                                if mode == "wb":
+                                    inherited_prefix = False
+                                advertised_size = total_size if expected_size is None else None
+                                restart = False
+                        if chunk:
+                            f.write(chunk)
+                        if read_error is not None or not chunk:
                             break
-                        f.write(chunk)
-            os.replace(part, dest)
-            return
+                    if replacement is not None:
+                        f.close()
+                        os.replace(replacement, part)
+                        inherited_prefix = False
+                        advertised_size = total_size if expected_size is None else None
+                        restart = False
+                if response_length is not None and received < response_length:
+                    raise OSError(f"incomplete HTTP response: received {received} of {response_length} bytes") from read_error
+                total = response_start + received
+                if total_size is not None and total < total_size:
+                    raise OSError(f"incomplete checkpoint: received {total} of {total_size} bytes") from read_error
+                if read_error is not None:
+                    # The payload can be intact even if the final chunk marker is missing.
+                    if expected_sha256 is not None and sha256_file(part) == expected_sha256:
+                        return None
+                    if expected_sha256 is not None and inherited_prefix and total_size == total:
+                        # The advertised payload is complete, so a range at EOF cannot fix the digest.
+                        restart = True
+                    raise read_error
         except Exception as exc:  # network errors: retry with back-off
             last = exc
-            time.sleep(min(60, 5 * attempt))
+            if isinstance(exc, HTTPError):
+                exc.close()
+                if have and exc.code == 416:
+                    # Keep the old partial until a replacement response can be written.
+                    restart = True
+                elif 400 <= exc.code < 500 and exc.code not in (408, 429):
+                    raise RuntimeError(f"checkpoint request failed: {url}: {exc}") from exc
+            if attempt < retries:
+                time.sleep(min(60, 5 * attempt))
+        else:
+            if expected_sha256 is None:
+                return None
+            got = sha256_file(part)
+            if got == expected_sha256:
+                return None
+            if resp.status == 206 and total_size is None and attempt < retries:
+                # Without a total, a complete range can still be followed by more bytes.
+                continue
+            if not inherited_prefix or attempt == retries:
+                return got
+            # A stale prefix can survive a valid 206. Spend the next attempt
+            # on a full GET, keeping the partial until that response can be written.
+            restart = True
     raise RuntimeError(f"download failed after {retries} attempts: {url}: {last}")
 
 
@@ -181,18 +314,37 @@ def fetch(key: str, cache_dir: str | os.PathLike, download: bool = True) -> Path
     c = REGISTRY[key]
     path = local_path(key, cache_dir)
     if path.is_file():
-        got = sha256_file(path)
-        if got == c.sha256:
-            return path
-        raise RuntimeError(f"{path}: sha256 {got} != pinned {c.sha256}; delete it to re-download")
+        return _verify_cached(c, path)
     if not download:
         raise FileNotFoundError(f"{key}: {path} missing (run `inksweep fetch` or allow downloads)")
-    _download(c.url, path)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    # Keep the lock file so waiters and new callers always lock the same inode.
+    with lock.open("a+b") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        if path.is_file():
+            return _verify_cached(c, path)
+
+        part = path.with_name(path.name + ".part")
+        if part.is_file() and (c.size is None or part.stat().st_size == c.size):
+            if sha256_file(part) == c.sha256:
+                os.replace(part, path)
+                return path
+
+        got = _download(c.url, part, expected_size=c.size, expected_sha256=c.sha256)
+        if got is not None:
+            bad = path.with_name(path.name + ".bad")
+            os.replace(part, bad)
+            raise RuntimeError(f"{key}: downloaded file has sha256 {got}, pinned {c.sha256} (kept as {bad})")
+        os.replace(part, path)
+        return path
+
+
+def _verify_cached(checkpoint: Checkpoint, path: Path) -> Path:
     got = sha256_file(path)
-    if got != c.sha256:
-        bad = path.with_name(path.name + ".bad")
-        os.replace(path, bad)
-        raise RuntimeError(f"{key}: downloaded file has sha256 {got}, pinned {c.sha256} (kept as {bad})")
+    if got != checkpoint.sha256:
+        raise RuntimeError(f"{path}: sha256 {got} != pinned {checkpoint.sha256}; delete it to re-download")
     return path
 
 

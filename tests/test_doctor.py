@@ -265,3 +265,64 @@ def test_pins_match_the_readers_and_the_node_setup():
     assert f"OPENCV_WHEEL_URL={D.OPENCV_WHEEL_URL}\n" in setup
     assert f"OPENCV_WHEEL_SHA256={D.OPENCV_WHEEL_SHA256}\n" in setup
     assert f"VILLA_COMMIT={D.VILLA_COMMIT}" in (node / "common.sh").read_text()
+
+
+@pytest.mark.parametrize(("available", "error", "status"), [
+    (True, None, "ok"),
+    (False, None, "fail"),
+    (True, "RuntimeError: probe failed", "fail"),
+])
+def test_apple_mps_does_not_require_cuda(available, error, status):
+    info = dict(torch="2.15.0", cuda_build=None, torchvision="0.29.2",
+                mps_available=available, mps_error=error)
+    checks, _ = D.check_torch(fake_probe({TORCH: ok_json(info)}), apple_mps=True)
+    assert [(c.name, c.status) for c in checks] == [("torch", "ok"), ("mps", status)]
+    if error:
+        assert error in checks[1].detail
+    assert "nvidia" not in checks[1].fix
+
+
+def test_mps_probe_crash_is_attributed_to_the_gpu():
+    info = dict(done=["torch"], torch="2.15.0", cuda_build=None)
+    _, progress, _ = ok_json(info)
+    checks, _ = D.check_torch(fake_probe({TORCH: (-11, progress, "")}), apple_mps=True)
+    assert checks[0].status == "ok"
+    assert checks[1].name == "mps" and checks[1].status == "fail"
+    assert "SIGSEGV" in checks[1].detail
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_checkpoint_download_backs_off_only_before_retry(tmp_path, monkeypatch, recover):
+    from io import BytesIO
+    from unittest.mock import Mock, call
+    from urllib.error import URLError
+
+    from inksweep.readers import checkpoints
+
+    class PartialResponse(BytesIO):
+        status = 206
+        headers = {"Content-Range": "bytes 6-11/12"}
+
+    destination = tmp_path / "model.ckpt"
+    partial = destination.with_suffix(".ckpt.part")
+    partial.write_bytes(b"prefix")
+    error = URLError("injected connection failure")
+    fetch = Mock(side_effect=[error, PartialResponse(b"suffix") if recover else error])
+    sleep = Mock()
+    monkeypatch.setattr(checkpoints.urllib.request, "urlopen", fetch)
+    monkeypatch.setattr(checkpoints.time, "sleep", sleep)
+
+    url = "https://example.invalid/model.ckpt"
+    if recover:
+        checkpoints._download(url, partial, retries=2)
+        assert partial.read_bytes() == b"prefixsuffix"
+        assert not destination.exists()
+    else:
+        with pytest.raises(RuntimeError, match="after 2 attempts"):
+            checkpoints._download(url, partial, retries=2)
+        assert partial.read_bytes() == b"prefix"
+        assert not destination.exists()
+
+    assert fetch.call_count == 2
+    assert all(request.args[0].get_header("Range") == "bytes=6-" for request in fetch.call_args_list)
+    assert sleep.call_args_list == [call(5)]

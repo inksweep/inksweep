@@ -12,13 +12,15 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 import numpy as np
+import torch
 
 from . import __version__
+from . import ensemble as ens
 from . import io as iox
 from .readers import builtin_readers, load_plugin
 from .readers import checkpoints as ck
 from .readers.spec import ReaderSpec
-from .sweep import Sweep, SweepConfig, run_parallel
+from .sweep import Sweep, SweepConfig, _CheckpointPaths, run_parallel
 
 LOG = logging.getLogger("inksweep")
 
@@ -46,10 +48,23 @@ def make_specs(names: Sequence[str], plugins: Sequence[str] = (), overrides: Opt
         if changes:
             spec = spec.with_options(**changes)
         out.append(spec)
-    names_seen = [s.name for s in out]
-    if len(set(names_seen)) != len(names_seen):
-        raise ValueError(f"duplicate reader names: {names_seen}")
+    validate_unique_reader_names(out)
     return out
+
+
+def _worker_specs(names, plugins, overrides, plugin_hashes) -> list[ReaderSpec]:
+    """Check the rebuilt specs before using them to plan or execute jobs."""
+    specs = make_specs(names, plugins, overrides)
+    for spec in specs:
+        if spec._plugin_source_sha256 != plugin_hashes[spec.name]:
+            raise ValueError(f"{spec.name}: plugin fingerprint changed after planning the sweep")
+    return specs
+
+
+def validate_unique_reader_names(specs: Sequence[ReaderSpec]) -> None:
+    names = [spec.name for spec in specs]
+    if len(set(names)) != len(names):
+        raise ValueError(f"duplicate reader names: {names}")
 
 
 def resolve_checkpoints(specs: Sequence[ReaderSpec], ckpt_dir: str, download: bool,
@@ -59,16 +74,22 @@ def resolve_checkpoints(specs: Sequence[ReaderSpec], ckpt_dir: str, download: bo
     explicit = explicit or {}
     for s in specs:
         if s.name in explicit:
-            files = [str(Path(p)) for p in explicit[s.name]]
-            paths[s.name] = files
+            files = _CheckpointPaths(str(Path(p)) for p in explicit[s.name])
             records[s.name] = [dict(path=Path(f).name, sha256=ck.sha256_file(f), source="given on the command line")
                                for f in files]
-            continue
-        if not s.checkpoints:
-            raise ValueError(f"{s.name}: no default checkpoint; pass --checkpoint {s.name}=PATH")
-        files = [str(ck.fetch(k, ckpt_dir, download)) for k in s.checkpoints]
+        else:
+            if not s.checkpoints:
+                raise ValueError(f"{s.name}: no default checkpoint; pass --checkpoint {s.name}=PATH")
+            # Populate missing entries first. Only new downloads need another digest after publication.
+            for k in s.checkpoints:
+                if k not in ck.REGISTRY or not ck.local_path(k, ckpt_dir).is_file():
+                    ck.fetch(k, ckpt_dir, download)
+            files = _CheckpointPaths(str(ck.local_path(k, ckpt_dir)) for k in s.checkpoints)
+            for k in s.checkpoints:
+                ck.fetch(k, ckpt_dir, download=False)
+            records[s.name] = ck.record(s.checkpoints)
+        files.check()
         paths[s.name] = files
-        records[s.name] = ck.record(s.checkpoints)
     return paths, records
 
 
@@ -112,7 +133,7 @@ def summarise_records(records: Sequence[dict]) -> dict:
     (MiB; ``None`` when not measured, e.g. on the CPU)."""
     per_reader: dict = {}
     for r in records:
-        if r.get("skipped"):
+        if r.get("skipped") or r.get("resumed"):
             continue
         d = per_reader.setdefault(r["reader"], dict(maps=0, tiles=0, seconds=0.0, **{k: None for k in PEAK_KEYS}))
         d["maps"] += 1
@@ -125,6 +146,39 @@ def summarise_records(records: Sequence[dict]) -> dict:
     return per_reader
 
 
+def _ensemble_config(options: Optional[dict]) -> Optional[ens.EnsembleConfig]:
+    if not options or not options.get("models"):
+        return None
+    models = list(options["models"])
+    if len(set(models)) != len(models):
+        raise ValueError(f"duplicate ensemble model in {models}")
+    orientation = options.get("orientation", "reading")
+    try:
+        ens.parse_flip(orientation)
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"invalid ensemble orientation: {orientation!r}") from exc
+    return ens.EnsembleConfig(models=models, stat_depths=list(options["stat_depths"]),
+                              write_depths=list(options["write_depths"]), display_depth=int(options["display_depth"]),
+                              orientation=orientation, area=options.get("area"), grey=options.get("grey", True))
+
+
+def _check_preview(surface: iox.SurfaceVolume, cfg: ens.EnsembleConfig) -> None:
+    """Only the display and write depths need CT planes. Statistics use reader maps."""
+    mid = surface.n_layers // 2
+    for depth in [cfg.display_depth, *cfg.write_depths]:
+        if not -mid <= depth < surface.n_layers - mid:
+            raise ValueError(f"{surface.name}: CT depth {depth} outside [{-mid}, {surface.n_layers - mid - 1}]")
+    if cfg.area is not None:
+        try:
+            x0, y0, x1, y1 = cfg.area
+            left, right, _ = slice(x0, x1).indices(surface.width)
+            top, bottom, _ = slice(y0, y1).indices(surface.height)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"preview area {cfg.area} needs four integer coordinates") from exc
+        if left >= right or top >= bottom:
+            raise ValueError(f"preview area {cfg.area} is empty on a {surface.width}×{surface.height} surface")
+
+
 def run(surface_path: str, out_dir: str, reader_names: Sequence[str], cfg: SweepConfig, *,
         plugins: Sequence[str] = (), ckpt_dir: str = "checkpoints", download: bool = True,
         devices: Sequence[str] = ("cuda",), phase_mask_spec: Optional[str] = None,
@@ -132,25 +186,60 @@ def run(surface_path: str, out_dir: str, reader_names: Sequence[str], cfg: Sweep
         overrides: Optional[dict] = None, ensemble_cfg: Optional[dict] = None, command: str = "",
         name: Optional[str] = None) -> dict:
     """The whole run; returns the ``ink.json`` dict (also written to ``out_dir/ink.json``)."""
+    cfg.validate()
+    if phase_mask_spec is not None and cfg.phase_merge != "select":
+        raise ValueError("a phase mask requires a select merge with two phases")
+    if cfg.phase_merge == "select" and not phase_mask_spec:
+        raise ValueError("a select merge needs a phase mask")
+    if len(reader_names) == 0:
+        raise ValueError("at least one sweep reader is required")
+    if len(devices) == 0:
+        raise ValueError("at least one sweep device is required")
+    parsed_devices = []
+    for device in devices:
+        try:
+            parsed_devices.append(torch.device(device))
+        except RuntimeError as exc:
+            raise ValueError(f"invalid sweep device {device!r}") from exc
+    backends = {device.type for device in parsed_devices}
+    if len(backends) > 1:
+        raise ValueError("sweep devices must use the same backend")
+    backend = backends.pop()
+    if backend == "cuda" and len(parsed_devices) > 1:
+        # Workers are spawned fresh, so an unindexed CUDA device starts at index 0.
+        indices = {device.index if device.index is not None else 0 for device in parsed_devices}
+        if len(indices) != len(parsed_devices):
+            raise ValueError(f"duplicate CUDA sweep device in {list(devices)!r}")
+    cfg.validate_backend(backend)
+    ecfg = _ensemble_config(ensemble_cfg)
     t_start = time.time()
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    surface = iox.open_surface(surface_path, voxel_size_um=voxel_um, name=name)
     specs = make_specs(reader_names, plugins, overrides)
-    paths, ck_records = resolve_checkpoints(specs, ckpt_dir, download, explicit_checkpoints)
+    out = Path(out_dir)
+    surface = iox.open_surface(surface_path, voxel_size_um=voxel_um, name=name)
+    if ecfg is not None:
+        _check_preview(surface, ecfg)
+        ecfg.voxel_um = surface.voxel_size_um
     phase_mask = iox.load_phase_mask(phase_mask_spec, (surface.height, surface.width)) if phase_mask_spec else None
+    out.mkdir(parents=True, exist_ok=True)
+    paths, ck_records = resolve_checkpoints(specs, ckpt_dir, download, explicit_checkpoints)
+    checkpoint_hashes = {name: [entry["sha256"] for entry in entries] for name, entries in ck_records.items()}
     surface_args = dict(path=str(surface_path), voxel_size_um=voxel_um, name=name)
     t_sweep = time.time()
     if len(devices) > 1:
-        factory = partial(make_specs, list(reader_names), list(plugins), overrides)
-        records = run_parallel(factory, surface_args, str(out), cfg, paths, list(devices), phase_mask)
+        # Include built-ins too: a renamed plugin can start or stop shadowing one.
+        plugin_hashes = {s.name: s._plugin_source_sha256 for s in specs}
+        factory = partial(_worker_specs, list(reader_names), list(plugins), overrides, plugin_hashes)
+        records = run_parallel(factory, surface_args, str(out), cfg, paths, list(devices), phase_mask,
+                               checkpoint_hashes=checkpoint_hashes, parent_surface=surface)
         load_s = None
     else:
-        sweep = Sweep(surface, out, cfg, device=devices[0], phase_mask=phase_mask)
+        sweep = Sweep(surface, out, cfg, device=devices[0], phase_mask=phase_mask,
+                      checkpoint_hashes=checkpoint_hashes, _borrow_surface=True)
         load_s = sweep.load_seconds
         records = []
         for s in specs:
-            records += [asdict(r) for r in sweep.run_reader(s, paths[s.name])]
+            computed = sweep.run_reader(s, paths[s.name], on_resume=records.append)
+            records.extend(asdict(r) for r in computed)
         del sweep
     sweep_s = time.time() - t_sweep
     ink = dict(schema="inksweep/ink/1", command=command,
@@ -163,15 +252,8 @@ def run(surface_path: str, out_dir: str, reader_names: Sequence[str], cfg: Sweep
                software=software())
     ink["timings"]["per_reader"] = summarise_records(records)
     iox.write_json(out / "ink.json", ink)
-    if ensemble_cfg is not None and ensemble_cfg.get("models"):
-        from . import ensemble as ens
-
-        ecfg = ens.EnsembleConfig(models=list(ensemble_cfg["models"]), stat_depths=list(ensemble_cfg["stat_depths"]),
-                                  write_depths=list(ensemble_cfg["write_depths"]),
-                                  display_depth=int(ensemble_cfg["display_depth"]),
-                                  orientation=ensemble_cfg.get("orientation", "reading"),
-                                  area=ensemble_cfg.get("area"), voxel_um=surface.voxel_size_um,
-                                  bins=ens.ensemble_bins(ink), grey=ensemble_cfg.get("grey", True))
+    if ecfg is not None:
+        ecfg.bins = ens.ensemble_bins(ink)
         t_e = time.time()
         ink["ensemble"] = ens.compute(out, surface, ecfg)
         ink["ensemble_settings"] = asdict(ecfg)

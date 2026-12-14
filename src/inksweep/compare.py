@@ -20,11 +20,13 @@ import json
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional, Sequence
 
 import numpy as np
 
 from . import io as iox
+from ._paths import check_publication
 from .tiling import depth_tag
 
 #: inksweep reader name -> the recipe's model key in file names
@@ -111,6 +113,7 @@ def compare(out_dir: str | Path, reference_dir: str | Path, name: str, readers: 
     out, ref_dir = Path(out_dir), Path(reference_dir)
     storages = storages or {}
     rows: list[MapComparison] = []
+    selection = iox.MapSelection(out)
     for reader in readers:
         storage = storages.get(reader, "u8_round" if reader.startswith("hecate") else "u8_floor")
         for orientation in orientations:
@@ -119,10 +122,18 @@ def compare(out_dir: str | Path, reference_dir: str | Path, name: str, readers: 
                 raw = out / "ink" / reader / "raw" / side / f"{depth_tag(d)}.tif"
                 refp = ref_dir / reference_name(name, reader, orientation, d, n_layers)
                 if not raw.is_file() or not refp.is_file():
+                    # A missing reference must not hide an unfinished sweep.
+                    if raw.is_file():
+                        selection.check(reader, side, d, raw, raw=True)
+                        missing = "reference"
+                    else:
+                        selection.record_missing(raw)
+                        missing = "ours"
                     rows.append(MapComparison(reader, side, orientation, d, refp.name, (), float("nan"), float("nan"),
                                               float("nan"), 0.0, 1.0, False,
-                                              "missing: " + ("ours" if not raw.is_file() else "reference")))
+                                              "missing: " + missing))
                     continue
+                selection.check(reader, side, d, raw, raw=True)
                 ours = quantise(iox.read_tif(raw), storage)
                 ref = read_reference(refp)
                 res = compare_map(ours, ref, r_min, max_diff)
@@ -135,6 +146,7 @@ def compare(out_dir: str | Path, reference_dir: str | Path, name: str, readers: 
                    mean_frac_equal=float(np.mean([r.frac_equal for r in compared])) if compared else float("nan"),
                    criteria=dict(r_min=r_min, max_abs_diff=max_diff))
     summary["all_passed"] = bool(compared) and summary["passed"] == len(rows)
+    selection.check_unchanged()
     return dict(summary=summary, maps=[asdict(r) for r in rows])
 
 
@@ -188,26 +200,58 @@ def export_reference(out_dir: str | Path, dest: str | Path, name: str, readers: 
     import cv2
 
     out, dest = Path(out_dir), Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
     storages = storages or {}
-    n = 0
+    maps = []
+    links = []
+    selection = iox.MapSelection(out)
     for reader in readers:
         storage = storages.get(reader, "u8_round" if reader.startswith("hecate") else "u8_floor")
         for orientation in orientations:
             side = "reading" if orientation == reading else "blind"
             for d in depths:
                 raw = out / "ink" / reader / "raw" / side / f"{depth_tag(d)}.tif"
+                if raw.is_symlink():
+                    links.append(raw)
                 if not raw.is_file():
+                    selection.record_missing(raw)
                     continue
-                q = quantise(iox.read_tif(raw), storage)
+                selection.check(reader, side, d, raw, raw=True)
                 target = dest / reference_name(name, reader, orientation, d, n_layers)
-                if target.suffix == ".png":
-                    if not cv2.imwrite(str(target), q):
-                        raise OSError(target)
-                else:
-                    iox.write_tif(target, q, compression="lzw")
-                n += 1
-    return n
+                maps.append((raw, target, storage))
+
+    dest.mkdir(parents=True, exist_ok=True)
+    if not maps:
+        return 0
+
+    # Even a skipped, dangling input can start pointing at an exported map.
+    if links:
+        targets = [target for _, target, _ in maps]
+        for link in links:
+            check_publication(targets, link, "a raw map", operation="reference export", include_missing=True)
+
+    # Finish every read and encode before replacing any existing reference.
+    # Stage on the destination filesystem and hold only one map in memory.
+    with TemporaryDirectory(dir=dest) as folder:
+        staged = []
+        for i, (raw, target, storage) in enumerate(maps):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_dir() and not target.is_symlink():
+                raise IsADirectoryError(target)
+            q = quantise(iox.read_tif(raw), storage)
+            tmp = Path(folder) / f"{i}{target.suffix}"
+            if target.suffix == ".png":
+                if not cv2.imwrite(str(tmp), q):
+                    raise OSError(target)
+            else:
+                iox.write_tif(tmp, q, compression="lzw")
+            del q
+            staged.append((tmp, target))
+
+        selection.check_unchanged()
+        # Each rename is atomic, but the set of renames is not.
+        for tmp, target in staged:
+            tmp.replace(target)
+    return len(maps)
 
 
 def markdown_table(report: dict, limit: int = 40) -> str:

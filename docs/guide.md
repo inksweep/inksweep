@@ -67,7 +67,9 @@ status is 1 when a check failed; `--json` prints the checks for a bug report.
    `metadata.json` (never from a file name), and the scroll axis as JSON (`{"control_points": [{"x": …, "y": …,
    "z": …}, …]}` in level-0 voxels).
 2. **Plan the render.** This prints the render size, the share of mesh normals pointing away from the axis and the
-   amount of CT to fetch, then stops:
+   number of uncached CT chunks to fetch, then stops. `to_fetch_decoded_bytes` estimates how many bytes those
+   chunks will occupy in the decoded cache. `to_fetch_gb` reports the same estimate in decimal GB, rounded to
+   two places. Compressed transfer size depends on the source data.
 
    ```bash
    inksweep render MESH.tifxyz --volume VOLUME_URL --cache ct_cache --out sv --layers 66 \
@@ -126,10 +128,59 @@ inksweep compare-render VC3D_RENDER.zarr SURFACE --names vc3d,inksweep --max-shi
 inksweep export-ct --volume VOLUME_URL --cache ct_cache --out ct_level0.zarr
 ```
 
+Use a separate CT cache for each volume and pyramid level. Render and export can share a cache for the same source.
+If an older cache already contains chunks or a missing-chunk list, use a fresh cache directory so the source can be
+recorded before fetching. CT exports can be retried at the same destination for the same volume and layout.
+Repeat exports retain chunks previously exported from that level, even after cache eviction. In the command output
+and `inksweep_export.json`, `chunks` counts chunks processed from the current cache, and `total_chunks` includes
+retained chunks in the selected level.
+Use an empty destination for an older export without provenance or for a different source.
+Remote CT fetches record HTTP 404 as missing. Other HTTP client errors stop the fetch immediately, except timeouts
+(408) and rate limits (429), which are retried.
+Use a fresh cache if an older InkSweep version ran while access to the volume was denied.
+
 Write negative depth ranges as `--depths=-15..15` (with `=`), so that the shell argument is not read as an option.
 
 Runs are resumable: each map has a marker (`ink/<reader>/.done/`); re-running skips finished maps and refuses to mix
-maps made with other settings. `--gpus` starts one process per GPU on a shared job queue.
+maps made with other settings or a different surface. Surface compatibility uses the loaded voxels, volume shape,
+and voxel size. Resume also checks the tile limit for each preprocessing group. Changing `group_bytes`
+can change tensor strides and floating-point results even at the same batch size. Budgets that give the
+same tile limit are compatible, including after the Apple GPU memory cap. Maps with older markers
+that lack a surface fingerprint or group limit are recomputed once. `--gpus` starts one process per GPU
+on a shared job queue. Each worker opens the surface independently. The first job waits until all workers
+report matching surface fingerprints. InkSweep also compares the shape and voxel size with the parent
+process and checks the pixels of a multi-page TIFF already loaded there. Keep the input stable throughout
+the run. For lazy stacks and Zarr, changes before all workers read the data can go undetected.
+
+Before writing a map, InkSweep marks that depth and side as pending. If the run stops, retry with the same
+inputs and settings. Resume rebuilds the unfinished map and checks the requested TIFFs against the paths
+and byte counts recorded at completion. Older markers lack byte counts. If the marker contains a
+SHA-256 table, each requested TIFF must have a digest of 64 lowercase hexadecimal digits. Default
+resume checks the format without reading the TIFF contents, so it cannot detect same-size changes.
+
+Use `run --verify-output-hashes` to record SHA-256 digests and check them on subsequent runs with that
+flag. This reads each requested TIFF in full. A missing or incorrect digest causes that map to be
+recomputed. If verification detects a change to the marker or a requested TIFF while hashing, the
+run stops. Retry after writes finish. This check does not lock the output directory.
+Ensemble, depth mean, comparison and reference export check selected inputs for incomplete
+writes and verify any recorded digests. Comparison checks each selected raw TIFF that exists,
+even when its reference is missing. Comparison and reference export stop if a skipped raw map
+appears during verification. These commands recheck the file identities of selected TIFFs
+and completion markers to catch changes during verification. Keep inputs stable until the command
+finishes, as these checks do not lock files. Each command rejects conflicting surface fingerprints
+among the maps it uses, including depths used only for statistics. For numbered TIFF layers, multi-page
+TIFFs and in-memory arrays, the ensemble also checks the CT against any selected fingerprint before
+writing. When redrawing, use the original surface and pass the original `--voxel-um` if the
+voxel size is unknown. Moving the file is fine. For Zarr, the ensemble checks the CT during
+the statistics pass if any selected map records the per-layer fingerprint (`surface_layers_digest`).
+Older receipts still resume without recomputation. A Zarr redraw using only older receipts
+cannot verify the CT against the maps.
+Imported maps and older maps without fingerprints can still be used, but their source
+and that of external references cannot be verified. Keep one output folder per surface.
+
+Use distinct pads with `--keep-phases` because each pad determines one filename. Older runs without
+recorded phase paths rebuild once when phase TIFFs are requested. For a select merge, requesting
+`--keep-phases --no-need-masks` also rebuilds any phases saved with tile pruning.
 
 ## Exact and fast mode
 
@@ -157,8 +208,20 @@ acceptance for exact mode is therefore r ≥ 0.9999 and max |difference| ≤ 1/2
 weights, large batches, vectorised blending, GPU resampling, and optionally `--compile` (torch.compile) and
 `--cuda-graphs`. Acceptance: r ≥ 0.999 for every map.
 
-Both modes run, with a `select` phase merge, only the tiles that touch the pixels the merge takes from each phase.
-This halves the tile-phase cost and changes no output pixel.
+Only fast mode uses `--compile`. It pads short batches with zeros for a fixed input shape, which
+can affect readers that mix samples within a batch. Switching compilation on or off in fast mode
+rebuilds the maps. Older markers without this setting rebuild once in both modes because earlier
+versions could also pad exact batches.
+
+Changing `--no-channels-last` can change convolution rounding. Fast mode rebuilds maps when
+this option changes or the marker lacks the weight layout setting. Exact mode ignores the option.
+
+With a `select` merge, exact mode skips whole batches that contribute no selected pixels. Fast mode
+drops individual tiles before batching, which can change the result for a batch-sensitive reader.
+In either mode, pruning can change the size of a preprocessing group and the tensor strides seen
+by the reader. Changing `--no-need-masks` rebuilds select maps even without `--keep-phases`.
+With `--keep-phases`, switching back to pruning replaces the full phase TIFFs with pruned ones.
+Older select markers without the pruning setting rebuild once.
 
 ## GPU memory
 
@@ -225,17 +288,31 @@ inksweep render MESH.tifxyz --volume https://vesuvius-challenge-open-data.s3.us-
     --cache ct_cache --out SURFACE --layers 66 --normal-sign auto --umbilicus umbilicus.json --voxel-um 8.64
 ```
 
-A port of EconLearn's clean-room renderer (see `src/inksweep/render.py`), which reproduces `vc_render_tifxyz`'s
-documented behaviour (linear mode): pixel `(r, c)` at grid position `((r + 0.5) s, (c + 0.5) s)`, normal
-`(P[r, c+1] − P[r, c−1]) × (P[r+1, c] − P[r−1, c])` at the nearest node, layer `i` at `(i − (n − 1)/2)` voxels along
-it, trilinear sampling, truncation. Against VC3D's current release build every voxel is within one grey level
-([Validation](validation.md#rendering-inksweep-render-against-vc3d)).
+The renderer applies the mesh’s optional `mask.tif` before computing normals and planning CT reads.
+As in `vc_reader`, the first page must be single-channel and its dimensions must be whole multiples of the
+mesh dimensions. A zero anywhere in the corresponding block excludes that vertex. Nonzero values keep
+existing vertices. This mesh mask is independent of `--phase-mask`.
+
+The renderer is based on EconLearn's clean-room implementation (see `src/inksweep/render.py`).
+It centres the rounded canvas on the tifxyz grid. On each axis with `n` nodes, `m` output pixels and
+grid scale `s` (`sx` for columns, `sy` for rows), pixel `i` samples at approximately
+`n/2 + (i − (m − 1)/2) s / render_scale`. This reduces to the half-pixel convention for integral extents.
+Positions are bilinear. The normal is
+`(P[r, c+1] − P[r, c−1]) × (P[r+1, c] − P[r−1, c])` at the nearest node.
+For a stack of `L` layers, layer `i` samples the CT by trilinear interpolation at
+`(i − (L − 1)/2) × step` voxels along the unit normal.
+See the [original comparison with VC3D](validation.md#rendering-inksweep-render-against-vc3d) for the
+release and segment used in validation.
 
 Layer order and `--flip-normals`: without flipping, layer index increases along the mesh normal (as
 `vc_render_tifxyz` without `--flip-normals`, the PHerc. 343 render); `--normal-sign flip` stacks along −N (as
-`--flip-normals`). The surface-volume contract wants +d away from the scroll axis, so `--normal-sign auto` measures the
-share of outward normals against the scroll's umbilicus and flips when it is below one half, and refuses meshes whose
-normals point both ways. The decision and the measured share are written to `surface.json`. CT chunks are fetched
+`--flip-normals`). These orders assume a positive `--step`. A negative step reverses either order.
+A zero step repeats the central sample and leaves the depth direction undefined.
+
+To keep +d away from the scroll axis, `--normal-sign auto` measures the share of outward normals among samples
+with a radial component. It flips below one half for a positive step and above one half for a negative step. Auto requires
+`--force` or an explicit sign when the share is ambiguous or there are no radial measurements. The decision and the
+measured share are written to `surface.json`. CT chunks are fetched
 once into a disk cache; a missing chunk is never cached as zeros, and a chunk missing where the volume's coarse level
 shows data stops the render.
 

@@ -97,6 +97,17 @@ def map_file(out: Path, model: str, side: str, d: int) -> Path:
     return (base if side == "reading" else base / "blind") / f"{depth_tag(d)}.tif"
 
 
+def _check_maps(out: Path, models: Sequence[str], reading: Sequence[int], blind: Sequence[int]) -> iox.MapSelection:
+    """Check all selected maps before writing anything, including depths used only for statistics."""
+    selection = iox.MapSelection(out)
+    for model in models:
+        for side, depths in (("reading", reading), ("blind", blind)):
+            for d in depths:
+                selection.check(model, side, d, map_file(out, model, side, d))
+    selection.check_unchanged()
+    return selection
+
+
 def _ct_stats(surface: iox.SurfaceVolume, write_depths: Sequence[int]) -> tuple[np.ndarray, list, dict]:
     mid = surface.n_layers // 2
     lo_l, hi_l = max(0, mid - 15), min(surface.n_layers - 1, mid + 15)
@@ -119,6 +130,9 @@ def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig
     """The recipe's statistics, the ensemble maps and the images; returns the stats dict (also ``ink/stats.json``)."""
     out = Path(out_dir)
     flip = parse_flip(cfg.orientation)
+    outputs = set(cfg.write_depths) | {cfg.display_depth}
+    selection = _check_maps(out, cfg.models, sorted(outputs.union(cfg.stat_depths)), sorted(outputs))
+    surface = selection.for_redraw(surface)
     h, w = surface.height, surface.width
     valid, (ct_lo, ct_hi), ctx = _ct_stats(surface, sorted(set(cfg.write_depths) | {cfg.display_depth}))
     sub = np.zeros_like(valid)
@@ -173,6 +187,7 @@ def compute(out_dir: str | Path, surface: iox.SurfaceVolume, cfg: EnsembleConfig
         e /= len(ens_models)
         ens["p1"], ens["p99_5"] = (float(x) for x in np.percentile(e.ravel(), [P_LO, P_HI]))
         ens["n_grid"] = int(e.size)
+    selection.check_unchanged()
     stats["ensemble"] = ens
     stats["orientation"] = cfg.orientation
     iox.write_tif(out / "ink" / "valid.tif", valid.astype(np.uint8))
@@ -276,6 +291,8 @@ def depth_mean(out_dir: str | Path, model: str, offsets: Sequence[int], depths: 
     """A derived model whose map at ``d`` is the mean of ``model`` at ``d + offset`` (e.g. Hecate's +-1 ensemble or
     the z-window average of ``zavg_infer.sh``); written as ``ink/<new_name>/dNN.tif`` (and ``blind/``)."""
     out = Path(out_dir)
+    inputs = sorted({d + offset for d in depths for offset in offsets})
+    _check_maps(out, [model], inputs, inputs)
     name = new_name or f"{model}_dmean{'_'.join(str(o) for o in offsets)}"
     for side in ("reading", "blind"):
         for d in depths:
