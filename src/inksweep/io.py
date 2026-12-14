@@ -20,7 +20,10 @@ import hashlib
 import json
 import os
 import re
+import stat
+import sys
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
@@ -39,8 +42,9 @@ class SurfaceVolume:
     name: str
     layers: Any
     kind: str
-    voxel_size_um: Optional[float] = None
+    voxel_size_um: Optional[float] = None    # in-plane pixel size
     meta: dict = field(default_factory=dict)
+    layer_spacing_um: Optional[float] = None  # defaults to the in-plane pixel size
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -91,14 +95,17 @@ def to_uint8(a: np.ndarray) -> np.ndarray:
     raise TypeError(f"surface volumes must be uint8 (or uint16), got {a.dtype}")
 
 
-def _open_zarr(path: Path) -> Any:
+def _open_zarr(path: Path) -> tuple[Any, dict]:
     import zarr
 
     node = zarr.open(str(path), mode="r")
+    meta = node.attrs.get("inksweep_render", {})
+    if not isinstance(meta, dict):
+        raise ValueError(f"{path}: expected an inksweep_render metadata object")
     if hasattr(node, "shape"):
-        return node
+        return node, meta
     try:
-        return node["0"]
+        return node["0"], meta
     except KeyError as exc:
         raise ValueError(f"{path}: zarr group without array '0'") from exc
 
@@ -150,6 +157,45 @@ def read_surface_json(folder: Path) -> dict:
     return json.loads(p.read_text()) if p.is_file() else {}
 
 
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate field {key!r}")
+        fields[key] = value
+    return fields
+
+
+def read_map_marker(path: Path) -> Optional[dict]:
+    """Imported maps can lack a marker. A broken or ambiguous marker is an error."""
+    try:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+        rec = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+        if not isinstance(rec, dict):
+            raise ValueError("expected a JSON object")
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RuntimeError(f"{path}: invalid completion marker ({exc})") from exc
+    return rec
+
+
+def receipt_spacing(rec: dict, path: Path) -> Optional[list[float]]:
+    """A missing field is a legacy marker. A present field must describe both pitches."""
+    if "spacing_um" not in rec:
+        return None
+    pair = rec["spacing_um"]
+    if (not isinstance(pair, list) or len(pair) != 2
+            or any(type(v) not in (int, float) or not 0 < v <= sys.float_info.max for v in pair)):
+        raise RuntimeError(f"{path}: expected two finite positive numbers for spacing_um")
+    return pair
+
+
 def voxel_size_from_meta(meta: dict) -> Optional[float]:
     for key in VOXEL_KEYS:
         if key in meta:
@@ -160,6 +206,35 @@ def voxel_size_from_meta(meta: dict) -> Optional[float]:
     return None
 
 
+def _is_inksweep_render(meta: dict) -> bool:
+    return str(meta.get("renderer", "")).partition(" ")[0] == "inksweep.render"
+
+
+def _render_spacing(p: Path, meta: dict) -> tuple[float, float]:
+    try:
+        vox = voxel_size_from_meta({k: v for k, v in meta.items() if not isinstance(v, bool)})
+    except OverflowError as exc:
+        raise ValueError(f"{p}: render voxel size must be finite and positive") from exc
+    if vox is None or not 0 < vox < float("inf"):
+        raise ValueError(f"{p}: render voxel size must be finite and positive")
+
+    # InkSweep records the source CT pitch. Zoom changes pixels, signed step changes layers.
+    scale, step = meta.get("render_scale", 1), meta.get("step", 1)
+    try:
+        if isinstance(scale, bool) or isinstance(step, bool):
+            raise ValueError
+        # Keep decimal metadata exact until the final rounding of each pitch.
+        # For example, 4.8 / 0.75 should land on the 6.4 µm reader limit.
+        ct = Fraction(str(vox))
+        layer_spacing = float(ct * abs(Fraction(str(float(step)))))
+        vox = float(ct / Fraction(str(float(scale))))
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError) as exc:
+        raise ValueError(f"{p}: invalid render_scale or step") from exc
+    if not (0 < vox < float("inf") and 0 <= layer_spacing < float("inf")):
+        raise ValueError(f"{p}: invalid render spacing")
+    return vox, layer_spacing
+
+
 def open_surface(path: str | os.PathLike, voxel_size_um: Optional[float] = None,
                  name: Optional[str] = None) -> SurfaceVolume:
     """Open any supported surface volume (see module docstring). ``voxel_size_um`` overrides the metadata."""
@@ -167,12 +242,14 @@ def open_surface(path: str | os.PathLike, voxel_size_um: Optional[float] = None,
     if not p.exists():
         raise FileNotFoundError(p)
     meta: dict = {}
+    embedded: dict = {}
     if p.is_dir() and (p / "layers.zarr").exists():
-        meta = read_surface_json(p)
-        layers, kind = _open_zarr(p / "layers.zarr"), "contract"
+        layers, embedded = _open_zarr(p / "layers.zarr")
+        meta, kind = read_surface_json(p) or embedded, "contract"
     elif p.is_dir() and (p.suffix == ".zarr" or (p / ".zgroup").exists() or (p / ".zarray").exists()
                          or (p / "zarr.json").exists()):
-        layers, kind = _open_zarr(p), "zarr"
+        layers, meta = _open_zarr(p)
+        kind = "zarr"
     elif p.is_dir() and _layer_files(p):
         layers, kind = TiffStack(_layer_files(p)), "tiffdir"
     elif p.is_dir() and (p / "layers").is_dir() and _layer_files(p / "layers"):
@@ -189,9 +266,22 @@ def open_surface(path: str | os.PathLike, voxel_size_um: Optional[float] = None,
         raise ValueError(f"{p}: not a surface volume (layers.zarr dir, zarr, TIFF-stack dir or multi-page TIFF)")
     if len(layers.shape) != 3:
         raise ValueError(f"{p}: expected (L, H, W), got {tuple(layers.shape)}")
-    vox = voxel_size_um if voxel_size_um is not None else voxel_size_from_meta(meta)
+    layer_spacing = None
+    if voxel_size_um is None and _is_inksweep_render(meta):
+        vox, layer_spacing = _render_spacing(p, meta)
+        # A render can stop after publishing layers.zarr but before replacing surface.json.
+        if meta is not embedded and _is_inksweep_render(embedded):
+            if _render_spacing(p / "layers.zarr", embedded) != (vox, layer_spacing):
+                raise ValueError(f"{p}: inconsistent render spacing in surface.json and layers.zarr")
+    elif (voxel_size_um is None and _is_inksweep_render(embedded)
+          and not any(key in meta for key in (*VOXEL_KEYS, "renderer", "render_scale", "step"))):
+        # An annotation-only surface.json should not hide the calibration on the layers.
+        vox, layer_spacing = _render_spacing(p / "layers.zarr", embedded)
+    else:
+        vox = voxel_size_um if voxel_size_um is not None else voxel_size_from_meta(meta)
     stem = name or (p.name[:-5] if p.name.endswith(".zarr") else p.name)
-    return SurfaceVolume(path=p, name=stem, layers=layers, kind=kind, voxel_size_um=vox, meta=meta)
+    return SurfaceVolume(path=p, name=stem, layers=layers, kind=kind, voxel_size_um=vox, meta=meta,
+                         layer_spacing_um=layer_spacing)
 
 
 # ----------------------------------------------------------------------------------------------- tile-phase masks

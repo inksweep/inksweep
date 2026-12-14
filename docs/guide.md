@@ -193,10 +193,29 @@ per reader and goes on.
 
 ## Inputs and outputs
 
-Input: a uint8 surface volume `(L, H, W)` where layer `i` sits at depth `d = i − L//2` voxels along the surface
+Input: a uint8 surface volume `(L, H, W)` where layer `i` sits at depth index `d = i − L//2` along the surface
 normal, positive away from the scroll axis. On such renders the readers' **reading side** is the `reverse` orientation
 (the released readers read inward); `--reading forward` changes that for renders stacked the other way. The voxel size
-comes from `surface.json` (`voxel_size_um`) or `--voxel-um`, never from a file name.
+comes from `surface.json` or from the embedded `inksweep_render` metadata when opening `layers.zarr` directly.
+
+For InkSweep renders, `voxel_size_um` is the CT voxel size. The pixel size is `voxel_size_um / render_scale`
+and the layer spacing is `voxel_size_um × abs(step)`. The reader applies its resampling tolerance to each
+independently. The reader keeps the stored order even for a negative step. A zero step repeats the same plane and cannot
+supply a depth window. On other inputs, `voxel_size_um` sets both spacings. Passing `--voxel-um` to the
+reader explicitly overrides both. Use a fresh output folder when changing spacing.
+
+InkSweep renders require a positive, finite CT voxel size unless you supply `--voxel-um`.
+When both `surface.json` and `layers.zarr` describe an InkSweep render, the reader checks that
+their effective spacings agree unless you override them. A mismatch can indicate an interrupted render.
+If `surface.json` only adds annotations such as a sample name, the reader keeps those annotations
+and uses the spacing embedded in `layers.zarr`.
+
+The benchmark reports the effective pixel and layer spacing in `bench.md` and in the
+`voxel_size_um` and `layer_spacing_um` fields of `bench.json`, including for crops.
+
+Before redrawing, `ensemble` checks the pixel and layer spacing recorded for each selected map,
+including maps used only for statistics. Repeat any `--voxel-um` override used for the sweep.
+Imported maps and older markers without spacing information cannot provide this check.
 
 Output directory:
 

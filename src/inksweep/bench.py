@@ -38,8 +38,8 @@ def crop_surface(surface: iox.SurfaceVolume, rows: Optional[tuple[int, int]],
         return surface
     data = surface.read(rows=rows, cols=cols)
     return iox.SurfaceVolume(path=surface.path, name=surface.name + "_crop", layers=data, kind="crop",
-                             voxel_size_um=surface.voxel_size_um, meta=dict(surface.meta, crop=dict(rows=rows,
-                                                                                                    cols=cols)))
+                             voxel_size_um=surface.voxel_size_um, layer_spacing_um=surface.layer_spacing_um,
+                             meta=dict(surface.meta, crop=dict(rows=rows, cols=cols)))
 
 
 def reference_seconds(tsv: str | Path) -> dict[str, dict[int, float]]:
@@ -169,6 +169,9 @@ def bench(surface_path: str, readers: Sequence[str], depths: Sequence[int], conf
     report: dict = dict(surface=surface.name, shape=list(surface.shape), depths=list(depths),
                         orientations=list(orientations), phases=[list(p) for p in phases],
                         max_gpu_mem_gb=max_gpu_mem_gb, profile=bool(profile), configs=[])
+    report["voxel_size_um"] = surface.voxel_size_um
+    report["layer_spacing_um"] = (surface.voxel_size_um if surface.layer_spacing_um is None
+                                  else surface.layer_spacing_um)
     for conf in configs:
         label = conf.get("label") or conf["mode"]
         report["configs"].append(bench_config(surface, specs, paths, conf, Path(out_dir) / label, depths=depths,
@@ -200,6 +203,9 @@ def markdown(report: dict) -> str:
     head = f"surface {report['surface']} {report['shape']}, depths {report['depths']}"
     if report.get("max_gpu_mem_gb"):
         head += f", CUDA allocator capped at {report['max_gpu_mem_gb']:g} GiB"
+    xy, z = report.get("voxel_size_um"), report.get("layer_spacing_um")
+    if xy is not None and z is not None:
+        head += f"\n\nInput spacing {xy} µm per pixel, {z} µm per layer"
     lines = [head, "",
              "| config | reader | s/map | tiles/map | tiles/s | first map s | load s | peak GPU GiB (reserved) | "
              "speedup vs reference |",
